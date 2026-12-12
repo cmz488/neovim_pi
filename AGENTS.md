@@ -26,8 +26,8 @@
 ## 目录
 
 ```text
-lua/pi/         插件实现，模块路径即 require("pi.*")
-plugin/pi.lua   命令注册与自动加载
+lua/neovimPi/         插件实现，模块路径即 require("neovimPi.*")
+plugin/neovimPi.lua   命令注册与自动加载
 extensions/     随插件分发的 TypeScript 输入桥接扩展
 doc/pi.txt      :help pi
 tests/          窗口、进程生命周期与输入桥接测试
@@ -36,7 +36,12 @@ tests/          窗口、进程生命周期与输入桥接测试
 ## 开发
 
 - 运行只要求 Neovim 0.10+ 和 PATH 中的 `pi` CLI。无需安装其他 Neovim 插件或手动注册 pi 扩展。
-- 测试跑在 `nvim --headless` 下，用 `tests/minimal.lua` 当最小 vimrc；测试框架定下来后把跑全量的那一条命令补在这里
+- 在仓库根目录运行以下两组测试。P0 检查底层交互能力，P1 通过真实 pi 进程检查插件。两者均在本地拦截测试输入，不调用模型。参见 [P0 技术验证](docs/p0.md)。
+
+```sh
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p0/run.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/run.lua
+```
 
 ## 开发顺序
 
