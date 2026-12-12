@@ -51,7 +51,11 @@ async function stream(id) {
         type: "message_end",
         message: { role: "assistant", timestamp: 1, content: [{ type: "text", text: TEXT }], stopReason: "stop" },
     }), 7);
-    process.stdout.write(record({ id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }));
+    // 同一批里先过期失败响应、后真正的成功响应：丢弃前者、处理后后者
+    process.stdout.write(
+        record({ id: "stale-2", type: "response", command: "prompt", success: false, error: "过期响应" })
+        + record({ id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }),
+    );
 }
 
 process.stdout.write("不是 JSON 的协议噪声\n");
