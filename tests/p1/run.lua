@@ -1,5 +1,5 @@
-local api = vim.api
 local ROOT = vim.fn.getcwd()
+local harness = dofile(ROOT .. "/tests/p1/harness.lua")
 local DIR = vim.fn.tempname()
 local PROJECT = DIR .. "/project with spaces"
 local LOG = DIR .. "/stdin.jsonl"
@@ -15,85 +15,59 @@ vim.fn.writefile({
         .. vim.fn.shellescape(ROOT .. "/tests/p1/fakePi.js") .. ' "$@"',
 }, DIR .. "/bin/pi")
 vim.fn.setfperm(DIR .. "/bin/pi", "rwx------")
-vim.env.PATH = DIR .. "/bin:" .. vim.env.PATH
-vim.env.NVIM_PI_FAKE_LOG = LOG
-vim.env.HOME = DIR
-vim.env.PI_CODING_AGENT_DIR = DIR .. "/agent"
-vim.opt.runtimepath:prepend(ROOT)
-vim.cmd("runtime plugin/neovimPi.lua")
-vim.cmd("cd " .. vim.fn.fnameescape(PROJECT))
-vim.o.columns = 140
-vim.o.lines = 42
 
-local function buffers(filetype)
-    local found = {}
-    for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
-        local buf = api.nvim_win_get_buf(win)
-        if vim.bo[buf].filetype == filetype then
-            found[#found + 1] = {
-                win = win,
-                buf = buf,
-                text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n"),
-            }
-        end
-    end
-    return found
-end
+local pi = harness.start({
+    root = ROOT,
+    cwd = PROJECT,
+    columns = 140,
+    lines = 42,
+    env = {
+        PATH = DIR .. "/bin:" .. vim.env.PATH,
+        HOME = DIR,
+        PI_CODING_AGENT_DIR = DIR .. "/agent",
+        NVIM_PI_FAKE_LOG = LOG,
+        LANG = "en_US.UTF-8",
+        TERM = "xterm-256color",
+    },
+})
 
-local function output()
-    return buffers("pioutput")[1] or error("未找到 pi 输出缓冲区")
-end
-
-local function draft()
-    return buffers("piprompt")[1] or error("未找到提示缓冲区")
-end
-
-local function wait_for(label, condition)
-    assert(vim.wait(10000, condition, 20), label .. "\n" .. output().text)
-    print("PASS " .. label)
-end
-
-local function submit(text, times)
-    local prompt = draft()
-    api.nvim_set_current_win(prompt.win)
-    api.nvim_buf_set_lines(prompt.buf, 0, -1, false, vim.split(text, "\n", { plain = true }))
-    local keys = "i" .. string.rep("<CR>", times or 1) .. "<Esc>"
-    api.nvim_feedkeys(api.nvim_replace_termcodes(keys, true, false, true), "xt", false)
-end
+local function output() return harness.output(pi) end
+local function draft() return harness.draft(pi) end
+local function windows(filetype) return harness.windows(pi, filetype) end
+local function submit(text, times) return harness.submit(pi, text, times) end
+local function wait_for(label, condition) return harness.wait_for(pi, label, condition) end
 
 local function sent_prompts()
     if vim.fn.filereadable(LOG) == 0 then return {} end
     local prompts = {}
     for _, line in ipairs(vim.fn.readfile(LOG)) do
-        local ok, command = pcall(vim.json.decode, line)
-        if ok and type(command) == "table" and command.type == "prompt" then
-            prompts[#prompts + 1] = command
+        local ok, record = pcall(vim.json.decode, line)
+        if ok and type(record) == "table" and record.type == "prompt" then
+            prompts[#prompts + 1] = record
         end
     end
     return prompts
 end
 
 local function check_layout()
-    vim.cmd("PiChat")
+    pi.command("PiChat")
     local view, prompt = output(), draft()
-    assert(api.nvim_get_current_win() == prompt.win, "打开面板后没有聚焦提示输入框")
-    for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
-        assert(vim.bo[api.nvim_win_get_buf(win)].buftype ~= "terminal", "面板里出现了终端缓冲区")
+    assert(prompt.current, "打开面板后没有聚焦提示输入框")
+    for _, win in ipairs(harness.windows(pi)) do
+        assert(win.buftype ~= "terminal", "面板里出现了终端缓冲区")
     end
-    local viewPos, promptPos = api.nvim_win_get_position(view.win), api.nvim_win_get_position(prompt.win)
-    assert(promptPos[1] > viewPos[1] and promptPos[2] == viewPos[2], "提示输入框不在输出区下方")
-    assert(api.nvim_win_get_width(view.win) == math.floor(140 * 0.4), "面板宽度不是编辑区的 40%")
-    assert(viewPos[2] == 140 - api.nvim_win_get_width(view.win), "面板不在编辑区右侧")
-    assert(api.nvim_win_get_height(prompt.win) == 3, "输入框初始高度不是 3 行")
+    assert(prompt.row > view.row and prompt.col == view.col, "提示输入框不在输出区下方")
+    assert(view.width == math.floor(140 * 0.4), "面板宽度不是编辑区的 40%")
+    assert(view.col == 140 - view.width, "面板不在编辑区右侧")
+    assert(prompt.height == 3, "输入框初始高度不是 3 行")
     assert(output().text:sub(1, 1) ~= "\n", "输出区以空行开头")
     wait_for("从项目目录以 rpc 模式启动 pi", function()
         if vim.fn.filereadable(DIR .. "/launch.txt") == 0 then return false end
         local launch = vim.fn.readfile(DIR .. "/launch.txt")
         return launch[1] == REAL and launch[2]:find("--mode rpc", 1, true) ~= nil
     end)
-    wait_for("命令失败与 stderr 分开呈现", function()
-        local text = output().text
-        return text:find("[stderr] 启动日志：替身已就绪", 1, true) ~= nil
+    wait_for("stderr 与协议记录分开呈现", function()
+        return output().text:find("[stderr] 启动日志：替身已就绪", 1, true) ~= nil
     end)
     wait_for("无法解析的记录只报错不中断", function()
         return output().text:find("无法解析", 1, true) ~= nil
@@ -130,12 +104,13 @@ end
 
 local function check_hide()
     local before = output().text
-    vim.cmd("PiHide")
-    assert(#buffers("pioutput") == 0 and #buffers("piprompt") == 0, "PiHide 后仍有面板窗口")
-    vim.cmd("PiChat")
+    pi.command("PiHide")
+    assert(#windows("pioutput") == 0 and #windows("piprompt") == 0, "PiHide 后仍有面板窗口")
+    pi.command("PiChat")
     assert(output().text == before, "重新打开面板改变了已有内容")
     assert(select(2, output().text:gsub("pi 已连接", "")) == 1, "重新打开面板重启了进程")
     assert(draft().text == "拒绝这条", "重新打开面板丢失草稿")
+    print("PASS 隐藏后保留进程、内容和草稿")
 end
 
 local function run()
@@ -143,17 +118,17 @@ local function run()
     check_stream()
     check_failure()
     check_hide()
-    vim.cmd("PiQuit")
-    assert(#buffers("pioutput") == 0 and #buffers("piprompt") == 0, "PiQuit 后仍有面板窗口")
+    pi.command("PiQuit")
+    assert(#windows("pioutput") == 0 and #windows("piprompt") == 0, "PiQuit 后仍有面板窗口")
     print("PASS PiQuit 关闭面板")
 end
 
 local ok, err = xpcall(run, debug.traceback)
-require("neovimPi").shutdown()
-vim.cmd("cd " .. vim.fn.fnameescape(ROOT))
+local logged = harness.stop(pi)
 vim.fn.delete(DIR, "rf")
 if not ok then
     print(err)
+    print(tostring(logged))
     vim.cmd("cquit 1")
 end
 vim.cmd("qa!")

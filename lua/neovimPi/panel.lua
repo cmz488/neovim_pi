@@ -93,19 +93,21 @@ function M.visible(session)
     return window(session.view) or window(session.prompt)
 end
 
+local function close_window(win)
+    if #api.nvim_tabpage_list_wins(0) == 1 then
+        api.nvim_win_set_buf(win, api.nvim_create_buf(true, false))
+        return
+    end
+    api.nvim_win_hide(win)
+end
+
 --- 收起面板，保留进程、草稿和宽度。
 function M.hide(session)
     session.open = false
     local view, prompt = window(session.view), window(session.prompt)
     if view then session.width = api.nvim_win_get_width(view) end
     for _, win in pairs({ prompt, view }) do
-        if win then
-            if #api.nvim_tabpage_list_wins(0) == 1 then
-                api.nvim_win_set_buf(win, api.nvim_create_buf(true, false))
-            else
-                api.nvim_win_hide(win)
-            end
-        end
+        if win then close_window(win) end
     end
     if session.origin and api.nvim_win_is_valid(session.origin) and
         api.nvim_win_get_tabpage(session.origin) == api.nvim_get_current_tabpage() then

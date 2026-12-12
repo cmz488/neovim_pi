@@ -42,8 +42,8 @@ local function entry_lines(entry)
 end
 
 local function at_bottom(win)
-    local bottom = api.nvim_win_call(win, function() return vim.fn.line("w$") end)
-    return bottom >= api.nvim_buf_line_count(api.nvim_win_get_buf(win))
+    local buf = api.nvim_win_get_buf(win)
+    return vim.fn.line("w$", win) >= api.nvim_buf_line_count(buf)
 end
 
 -- 只替换变化的行；窗口停在末尾时继续跟随新内容

@@ -41,7 +41,7 @@ function M.command(rpc, command, callback)
 end
 
 --- 按记录类型分流：命令响应回到对应请求，其余作为会话事件。
-local function dispatch(rpc, line)
+local function handle_record(rpc, line)
     local ok, record = pcall(vim.json.decode, line)
     if not ok or type(record) ~= "table" then
         return rpc.handlers.on_protocol_error(line)
@@ -65,7 +65,7 @@ end
 ---@param chunk string
 function M.feed(rpc, chunk)
     rpc.partial = M.split(rpc.partial, chunk, function(line)
-        dispatch(rpc, line)
+        handle_record(rpc, line)
     end)
 end
 

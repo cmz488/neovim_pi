@@ -41,7 +41,7 @@ EVENTS.extension_error = function(session, record)
         record.extensionPath or "?", record.error or UNKNOWN))
 end
 
-local function dispatch(session, process, record)
+local function route_event(session, process, record)
     if session.process ~= process then return end
     local handler = EVENTS[record.type]
     if handler then handler(session, record) end
@@ -77,7 +77,7 @@ function M.start(session)
     session.stderr = ""
     local handlers = {
         send = function(line) write(session, process, line) end,
-        on_event = function(record) dispatch(session, process, record) end,
+        on_event = function(record) route_event(session, process, record) end,
         on_protocol_error = function(message)
             transcript.add_error(session, "协议记录无法解析：" .. message)
         end,
