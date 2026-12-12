@@ -30,9 +30,10 @@
 
 输入完整的 `/model` 命令并发送，用 `Ctrl-W k` 切到上方窗口，方向键选择，回车确认或 `Esc` 取消。用 `Ctrl-W j` 回到输入框。更多操作见 `:help neovim_pi`。
 
-## 当前限制
+## 输入与限制
 
-- 暂未接入实时命令和文件候选。
+- 输入 `/` 或在空白后输入 `@` 可查询命令和项目文件，按 `Tab` 接受候选。文件搜索依赖 pi 可用的 `fd`。
+- 面板打开时，单独关闭或删除输入框会自动恢复草稿。使用 `:PiHide` 隐藏整个面板。
 - 同时替换 pi 提示编辑器的扩展可能引起输入框重复或发送失败。发送失败时会保留草稿。
 - 面板宽度可手动调整。底栏由 pi 及其扩展绘制。
 
@@ -43,4 +44,5 @@
 ```sh
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p0/run.lua
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/run.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/prompt.lua
 ```
