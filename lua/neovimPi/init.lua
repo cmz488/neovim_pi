@@ -19,6 +19,22 @@ local function submit(session)
     return function(text) piSession.send(session, text) end
 end
 
+local function abort(session)
+    return function() piSession.abort(session) end
+end
+
+-- 同一标签页只展示一个项目的面板；其余项目的进程、内容和草稿各自保留
+local function hide_others(active)
+    local dialog = require("neovimPi.dialog")
+    for _, session in pairs(sessions) do
+        if session ~= active then
+            if panel.visible(session) then panel.hide(session) end
+            -- 面板已隐藏时浮窗仍可能存在，切项目时也要收起
+            dialog.hide(session)
+        end
+    end
+end
+
 function M.open()
     if vim.fn.executable("pi") ~= 1 then
         return vim.notify("PATH 中找不到 pi", vim.log.levels.ERROR)
@@ -26,7 +42,10 @@ function M.open()
     local root = project()
     local session = sessions[root] or piSession.new(root)
     sessions[root] = session
-    local ok, err = pcall(panel.show, session, submit(session))
+    -- 状态变化时刷新面板底部状态栏，不改动其他窗口
+    session.on_status = function(current) panel.update_status(current) end
+    hide_others(session)
+    local ok, err = pcall(panel.show, session, submit(session), abort(session))
     if not ok then
         vim.notify("pi: " .. tostring(err), vim.log.levels.ERROR)
         return
@@ -36,7 +55,94 @@ end
 
 function M.hide()
     local session = current()
-    if session and panel.visible(session) then panel.hide(session) end
+    if not session then return end
+    if panel.visible(session) then return panel.hide(session) end
+    -- 面板已经隐藏时，扩展请求仍可能用 :PiDialog 开着浮窗
+    require("neovimPi.dialog").hide(session)
+end
+
+--- 把当前文件的路径插入草稿；只插路径，不读取文件内容，也不发送。
+function M.add_file()
+    local session = current()
+    if not session then return end
+    local name = api.nvim_buf_get_name(0)
+    if name == "" then return vim.notify("pi: 当前缓冲区没有文件路径", vim.log.levels.WARN) end
+    local root = session.root
+    local path = name
+    if name:sub(1, #root) == root then
+        path = name:sub(#root + 2)
+    end
+    if not require("neovimPi.candidates").insert(session, "@" .. path) then
+        return vim.notify("pi: 没有可插入的提示输入框", vim.log.levels.WARN)
+    end
+    vim.notify("pi: 已插入文件路径 " .. path, vim.log.levels.INFO)
+end
+
+--- 把最近一次视觉选区插入草稿；只插所选文字，不发送。
+function M.add_selection()
+    local session = current()
+    if not session then return end
+    local start = vim.fn.getpos("'<")
+    local finish = vim.fn.getpos("'>")
+    if start[2] == 0 or finish[2] == 0 then
+        return vim.notify("pi: 没有可用的视觉选区", vim.log.levels.WARN)
+    end
+    -- getregion 按视觉模式取选区，列按字节处理，中文与部分行都对
+    local mode = vim.fn.visualmode()
+    local ok, region = pcall(vim.fn.getregion, start, finish, { type = mode == "" and "v" or mode })
+    if not ok or type(region) ~= "table" or #region == 0 then
+        return vim.notify("pi: 没有可用的视觉选区", vim.log.levels.WARN)
+    end
+    local lines = region
+    local text = table.concat(lines, "\n")
+    if not require("neovimPi.candidates").insert(session, text) then
+        return vim.notify("pi: 没有可插入的提示输入框", vim.log.levels.WARN)
+    end
+    vim.notify(("pi: 已插入 %d 行所选内容"):format(#lines), vim.log.levels.INFO)
+end
+
+--- 加载更早的一页会话历史。
+function M.older()
+    local session = current()
+    if not session then return end
+    local ok, message = piSession.older(session)
+    vim.notify("pi: " .. message, ok and vim.log.levels.INFO or vim.log.levels.WARN)
+end
+
+--- 复制一条回复的原始 Markdown：输出区按光标所在回复，输入区取最近回复。
+function M.copy()
+    local session = current()
+    if not session then return end
+    local row
+    if session.view and api.nvim_get_current_buf() == session.view then
+        row = api.nvim_win_get_cursor(0)[1]
+    end
+    local text, where = require("neovimPi.transcript").reply_at(session, row)
+    if text == "" or where == "none" then
+        -- 没有正文回复时不覆盖寄存器里已有的内容
+        return vim.notify("pi: 还没有可复制的正文回复", vim.log.levels.WARN)
+    end
+    vim.fn.setreg(vim.v.register, text)
+    vim.notify(("pi: 已复制%s回复到寄存器 %s"):format(where == "cursor" and "光标所在" or "最近一条", vim.v.register),
+        vim.log.levels.INFO)
+end
+
+--- 打开待处理的扩展弹窗；面板隐藏时用它回应请求。
+function M.dialog()
+    local session = current()
+    if not session then return end
+    local dialog = require("neovimPi.dialog")
+    if not dialog.pending(session) then
+        return vim.notify("pi: 没有待处理的请求", vim.log.levels.INFO)
+    end
+    dialog.show_next(session)
+    dialog.show_current(session)
+end
+
+--- 中断当前项目的任务。
+function M.abort()
+    local session = current()
+    if session then piSession.abort(session) end
 end
 
 function M.toggle()

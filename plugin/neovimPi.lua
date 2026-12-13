@@ -6,6 +6,12 @@ local commands = {
     PiHide = "hide",
     PiToggle = "toggle",
     PiQuit = "quit",
+    PiAbort = "abort",
+    PiOlder = "older",
+    PiCopy = "copy",
+    PiAddFile = "add_file",
+    PiAddSelection = "add_selection",
+    PiDialog = "dialog",
 }
 for name, action in pairs(commands) do
     vim.api.nvim_create_user_command(name, function() require("neovimPi")[action]() end, {})

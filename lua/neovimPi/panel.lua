@@ -1,6 +1,8 @@
 local api = vim.api
 local M = {}
 
+local PROMPT_STATUS = " Pi ▸ 输入  %=%l:%c "
+
 local function window(buf)
     if not buf or not api.nvim_buf_is_valid(buf) then return end
     local win = vim.fn.bufwinid(buf)
@@ -24,69 +26,290 @@ local function resize(session)
     end
 end
 
+--- 草稿与光标另存一份，输入框被关闭、删除或擦除后仍可还原。
+local function save_draft(session)
+    local buf = session.prompt
+    if not buf or not api.nvim_buf_is_valid(buf) or not api.nvim_buf_is_loaded(buf) then return end
+    if vim.bo[buf].filetype ~= "piprompt" then return end
+    session.draft = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    local win = window(buf)
+    if win then session.cursor = api.nvim_win_get_cursor(win) end
+end
+
+--- 把光标放回上次位置，行长变化时贴到行尾。
+local function place_cursor(session, win)
+    local cursor = session.cursor
+    if not cursor then return end
+    local count = api.nvim_buf_line_count(session.prompt)
+    local row = math.min(math.max(cursor[1], 1), count)
+    local text = api.nvim_buf_get_lines(session.prompt, row - 1, row, false)[1] or ""
+    api.nvim_win_set_cursor(win, { row, math.min(math.max(cursor[2], 0), #text) })
+end
+
+local lost -- 输入框消失后的恢复
+local attach -- 给提示缓冲区装按键与监听
+
+-- v:exiting 在退出前是 null，退出时是退出码；正常退出的 0 同样算退出
+---@param value any 省略时读 v:exiting
+---@return boolean
+function M.exiting(value)
+    local current = value
+    if current == nil then current = vim.v.exiting end
+    return current ~= nil and current ~= vim.NIL
+end
+
+--- 是否应该恢复输入框：面板可见、不在退出流程、也不在恢复中。
+---@param session table
+---@param value any 省略时读 v:exiting
+---@return boolean
+function M.wants_restore(session, value)
+    return session.open == true and not session.restoring and not M.exiting(value)
+end
+
+--- 新建提示缓冲区，沿用已保存的草稿；旧的无窗口缓冲区一并丢弃。
+local function new_prompt(session)
+    local old = session.prompt
+    session.prompt = nil
+    if old and api.nvim_buf_is_valid(old) and vim.fn.bufwinid(old) < 0 then
+        api.nvim_buf_delete(old, { force = true })
+    end
+    local buf = api.nvim_create_buf(false, true)
+    attach(session, buf)
+    if session.draft and session.draft ~= "" then
+        api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(session.draft, "\n", { plain = true }))
+    end
+    return buf
+end
+
+attach = function(session, buf)
+    session.prompt = buf
+    vim.bo[buf].bufhidden = "hide"
+    vim.bo[buf].swapfile = false
+    vim.bo[buf].filetype = "piprompt"
+    vim.b[buf].piRoot = session.root
+    -- 统一候选接口 + 原生 omnifunc；不覆盖任何补全按键
+    require("neovimPi.candidates").register(buf, session)
+    vim.keymap.set("i", "<CR>", function()
+        local text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+        if session.on_submit then session.on_submit(text) end
+    end, { buffer = buf })
+    vim.keymap.set("i", "<S-CR>", "<CR>", { buffer = buf })
+    vim.keymap.set({ "i", "n" }, "<C-c>", function()
+        if session.on_abort then session.on_abort() end
+    end, { buffer = buf })
+    api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+        buffer = buf,
+        callback = function()
+            resize(session)
+            save_draft(session)
+        end,
+    })
+    -- 光标在离开窗口或缓冲区前也会变，不能只靠 CursorMoved 的时机
+    api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "WinLeave", "BufLeave", "InsertLeave" }, {
+        buffer = buf,
+        callback = function() save_draft(session) end,
+    })
+    api.nvim_create_autocmd({ "BufUnload", "BufDelete", "BufWipeout" }, {
+        buffer = buf,
+        callback = function()
+            require("neovimPi.candidates").unregister(buf)
+            lost(session, buf)
+        end,
+    })
+end
+
+lost = function(session, buf)
+    if session.prompt == buf then
+        save_draft(session)
+        session.prompt = nil
+    end
+    -- 恢复过程自己删旧缓冲区时不再排队，避免重复重建
+    if not M.wants_restore(session) then return end
+    vim.schedule(function() M.restore(session) end)
+end
+
+-- 窗口被单独关闭时没有缓冲区事件，按窗口编号监听一次
+local function watch(session, win)
+    api.nvim_create_autocmd("WinClosed", {
+        pattern = tostring(win),
+        once = true,
+        callback = function()
+            if session.prompt_win ~= win then return end
+            session.prompt_win = nil
+            save_draft(session)
+            if not M.wants_restore(session) then return end
+            vim.schedule(function() M.restore(session) end)
+        end,
+    })
+end
+
+--- 把草稿与光标放回唯一一个输入框。
+local function build_prompt(session)
+    local view = window(session.view)
+    local buf = session.prompt
+    if not buf or not api.nvim_buf_is_valid(buf) or not api.nvim_buf_is_loaded(buf)
+        or vim.bo[buf].filetype ~= "piprompt" then
+        buf = new_prompt(session)
+    end
+    local win = session.prompt_win
+    if not win or not api.nvim_win_is_valid(win) or api.nvim_win_get_tabpage(win) ~= api.nvim_get_current_tabpage() then
+        api.nvim_set_current_win(view)
+        vim.cmd("belowright 3split")
+        win = api.nvim_get_current_win()
+    end
+    session.prompt_win = win
+    api.nvim_win_set_buf(win, buf)
+    configure(win)
+    vim.wo[win].statusline = PROMPT_STATUS
+    vim.wo[win].winfixheight = true
+    api.nvim_set_current_win(win)
+    place_cursor(session, win)
+    resize(session)
+    M.update_status(session)
+end
+
+--- 只恢复一个输入框，保留草稿与光标；面板不在屏幕上时不重建。
+function M.restore(session)
+    if not M.wants_restore(session) then return end
+    if window(session.prompt) or not window(session.view) then return end
+    session.restoring = true
+    local ok, err = pcall(build_prompt, session)
+    session.restoring = nil
+    if not ok then vim.notify("pi: 恢复输入框失败：" .. tostring(err), vim.log.levels.ERROR) end
+end
+
+-- 输出区里用原生键折叠过程：回车或 Tab 折叠光标所在那一层
+local function bind_folds(session, buf)
+    local transcript = require("neovimPi.transcript")
+    local function toggle()
+        local row = api.nvim_win_get_cursor(0)[1]
+        transcript.toggle(session, row)
+    end
+    vim.keymap.set("n", "<CR>", toggle, { buffer = buf, silent = true, desc = "pi: 展开/收起过程" })
+    vim.keymap.set("n", "<Tab>", toggle, { buffer = buf, silent = true, desc = "pi: 展开/收起过程" })
+end
+
 local function create_view(session)
     local buf = api.nvim_create_buf(false, true)
     session.view = buf
-    session.entries = {}
-    session.streaming = nil
     vim.bo[buf].buftype = "nofile"
     vim.bo[buf].bufhidden = "hide"
     vim.bo[buf].swapfile = false
     vim.bo[buf].filetype = "pioutput"
     vim.bo[buf].modifiable = false
     vim.b[buf].piRoot = session.root
-    return buf
-end
-
-local function create_prompt(session, on_submit)
-    local buf = api.nvim_create_buf(false, true)
-    session.prompt = buf
-    vim.bo[buf].bufhidden = "hide"
-    vim.bo[buf].swapfile = false
-    vim.bo[buf].filetype = "piprompt"
-    vim.b[buf].piRoot = session.root
-    vim.keymap.set("i", "<CR>", function()
-        on_submit(table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
-    end, { buffer = buf })
-    vim.keymap.set("i", "<S-CR>", "<CR>", { buffer = buf })
-    api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
-        buffer = buf,
-        callback = function() resize(session) end,
-    })
+    bind_folds(session, buf)
     return buf
 end
 
 local function show_prompt(session)
+    local view = window(session.view)
+    if view then api.nvim_set_current_win(view) end
     vim.cmd("belowright 3split")
-    api.nvim_win_set_buf(0, session.prompt)
-    configure(0)
-    vim.wo.statusline = " Pi ▸ 输入  %=%l:%c "
-    vim.wo.winfixheight = true
+    local win = api.nvim_get_current_win()
+    session.prompt_win = win
+    api.nvim_win_set_buf(win, session.prompt)
+    configure(win)
+    vim.wo[win].statusline = PROMPT_STATUS
+    vim.wo[win].winfixheight = true
+    watch(session, win)
+    place_cursor(session, win)
     resize(session)
+end
+
+--- 监听输出区宽度变化并重排；关闭窗口时释放监听，反复开关不会累积。
+local function watch_view(session, win)
+    local transcript = require("neovimPi.transcript")
+    if session.view_autocmds then
+        pcall(api.nvim_del_autocmd, session.view_autocmds.resize)
+        pcall(api.nvim_del_autocmd, session.view_autocmds.prompt)
+        pcall(api.nvim_del_autocmd, session.view_autocmds.closed)
+        session.view_autocmds = nil
+    end
+    -- 无 UI 的嵌入式环境不会触发 WinResized，回到面板时也按当前宽度重排一次
+    local view_resize = api.nvim_create_autocmd({ "VimResized", "WinResized", "WinEnter", "BufEnter" }, {
+        callback = function()
+            if session.view_win ~= win or not api.nvim_win_is_valid(win) then return end
+            pcall(transcript.reflow, session)
+            pcall(M.update_status, session)
+        end,
+    })
+    local prompt_resize = api.nvim_create_autocmd({ "VimResized", "WinResized", "WinEnter", "BufEnter" }, {
+        callback = function()
+            local prompt = window(session.prompt)
+            if not prompt then return end
+            pcall(M.update_status, session)
+        end,
+    })
+    local closed = api.nvim_create_autocmd("WinClosed", {
+        pattern = tostring(win),
+        once = true,
+        callback = function()
+            pcall(api.nvim_del_autocmd, prompt_resize)
+            if session.view_autocmds then
+                pcall(api.nvim_del_autocmd, session.view_autocmds.resize)
+                session.view_autocmds.resize = nil
+            end
+            if session.view_win == win then session.view_win = nil end
+        end,
+    })
+    session.view_autocmds = { resize = view_resize, prompt = prompt_resize, closed = closed }
+end
+
+--- 把会话状态写进面板底部窗口的原生 statusline；宽度不足时按优先级截断。
+---@param session table
+function M.update_status(session)
+    local status = require("neovimPi.status")
+    local ui = require("neovimPi.ui")
+    ui.refresh(session)
+    local win = window(session.prompt)
+    local text = status.format(session.status, win and api.nvim_win_get_width(win) or nil, ui.status_parts(session))
+    if win then
+        vim.wo[win].statusline = "%=" .. text:gsub("%%", "%%%%")
+    end
+    local view = window(session.view)
+    if view then
+        local prefix = " Pi · " .. vim.fn.fnamemodify(session.root, ":t")
+        local title = ui.title_text(session)
+        if title then prefix = prefix .. " ▸ " .. title end
+        vim.wo[view].statusline = prefix:gsub("%%", "%%%%") .. "  %=%l:%c "
+    end
 end
 
 --- 显示当前项目的面板：上方输出区，下方唯一的提示输入框。
 ---@param on_submit fun(text: string) 提交草稿
-function M.show(session, on_submit)
+---@param on_abort fun() 中断当前任务
+function M.show(session, on_submit, on_abort)
+    session.on_submit = on_submit
+    session.on_abort = on_abort
+    save_draft(session)
     local prompt, view = window(session.prompt), window(session.view)
     if prompt and view then
+        session.open = true
         api.nvim_set_current_win(prompt)
         return
     end
     if prompt or view then M.hide(session) end
     session.open = true
     session.origin = api.nvim_get_current_win()
-    if not session.view or not api.nvim_buf_is_valid(session.view) then create_view(session) end
-    if not session.prompt or not api.nvim_buf_is_valid(session.prompt) then
-        create_prompt(session, on_submit)
+    local recreate = not session.view or not api.nvim_buf_is_loaded(session.view)
+    if recreate then create_view(session) end
+    local prompt_buf = session.prompt
+    if not prompt_buf or not api.nvim_buf_is_valid(prompt_buf) or not api.nvim_buf_is_loaded(prompt_buf)
+        or vim.bo[prompt_buf].filetype ~= "piprompt" then
+        new_prompt(session)
     end
     local width = math.min(session.width or math.floor(vim.o.columns * 0.4), vim.o.columns - 2)
     vim.cmd("botright " .. width .. "vsplit")
     api.nvim_win_set_buf(0, session.view)
+    session.view_win = api.nvim_get_current_win()
+    if recreate then require("neovimPi.transcript").redraw(session, 0) end
+    watch_view(session, session.view_win)
     configure(0)
     vim.wo.wrap = true
     vim.wo.statusline = " Pi · " .. (vim.fn.fnamemodify(session.root, ":t"):gsub("%%", "%%%%")) .. "  %=%l:%c "
     show_prompt(session)
+    M.update_status(session)
 end
 
 function M.visible(session)
@@ -101,14 +324,26 @@ local function close_window(win)
     api.nvim_win_hide(win)
 end
 
---- 收起面板，保留进程、草稿和宽度。
+--- 收起面板，保留进程、草稿、光标和宽度。
 function M.hide(session)
+    save_draft(session)
+    -- 弹窗不跟着面板留在屏幕上，待处理请求等 :PiDialog 再打开
+    local ok, dialog = pcall(require, "neovimPi.dialog")
+    if ok then dialog.hide(session) end
+    if session.view_autocmds then
+        pcall(api.nvim_del_autocmd, session.view_autocmds.resize)
+        pcall(api.nvim_del_autocmd, session.view_autocmds.prompt)
+        pcall(api.nvim_del_autocmd, session.view_autocmds.closed)
+        session.view_autocmds = nil
+    end
+    session.view_win = nil
     session.open = false
     local view, prompt = window(session.view), window(session.prompt)
     if view then session.width = api.nvim_win_get_width(view) end
     for _, win in pairs({ prompt, view }) do
         if win then close_window(win) end
     end
+    session.prompt_win = nil
     if session.origin and api.nvim_win_is_valid(session.origin) and
         api.nvim_win_get_tabpage(session.origin) == api.nvim_get_current_tabpage() then
         api.nvim_set_current_win(session.origin)

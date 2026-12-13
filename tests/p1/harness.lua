@@ -9,6 +9,7 @@ local OBSERVE = [[
         local buf = api.nvim_win_get_buf(win)
         local position = api.nvim_win_get_position(win)
         windows[#windows + 1] = {
+            win = win,
             filetype = vim.bo[buf].filetype,
             buftype = vim.bo[buf].buftype,
             width = api.nvim_win_get_width(win),
@@ -16,6 +17,7 @@ local OBSERVE = [[
             row = position[1],
             col = position[2],
             current = api.nvim_get_current_win() == win,
+            piRoot = vim.b[buf].piRoot,
             text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n"),
         }
     end
@@ -76,6 +78,61 @@ function M.output(handle)
     return M.windows(handle, "pioutput")[1] or error("未找到 pi 输出缓冲区")
 end
 
+--- 列出某个项目根的面板窗口；root 为 nil 时列出全部。
+---@return table[]
+function M.of_root(handle, filetype, root)
+    local found = {}
+    for _, win in ipairs(handle.live(OBSERVE).windows) do
+        if win.filetype == filetype and (root == nil or win.piRoot == root) then
+            found[#found + 1] = win
+        end
+    end
+    return found
+end
+
+--- 读取某个项目输出区的内容，面板隐藏时同样可用。
+function M.output_text(handle, root)
+    local lines = handle.live([[
+        local root = ...
+        for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+            if vim.bo[buf].filetype == "pioutput" and vim.b[buf].piRoot == root then
+                return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+            end
+        end
+        return {}
+    ]], { root })
+    return table.concat(lines, "\n")
+end
+
+--- 在普通编辑窗口打开文件，不占用面板窗口。
+function M.edit(handle, path)
+    handle.live([[
+        local path = ...
+        local api = vim.api
+        local target
+        for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+            local filetype = vim.bo[api.nvim_win_get_buf(win)].filetype
+            if not target and filetype ~= "pioutput" and filetype ~= "piprompt" then target = win end
+        end
+        api.nvim_set_current_win(target)
+        vim.cmd("edit " .. vim.fn.fnameescape(path))
+    ]], { path })
+end
+
+--- 不经按键直接写入草稿，root 给定时只写该项目的输入框。
+function M.set_draft(handle, text, root)
+    handle.live([[
+        local text, root = ...
+        local api = vim.api
+        for _, buf in ipairs(api.nvim_list_bufs()) do
+            if vim.bo[buf].filetype == "piprompt" and (root == nil or vim.b[buf].piRoot == root) then
+                api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n", { plain = true }))
+                return
+            end
+        end
+    ]], { text, root })
+end
+
 function M.draft(handle)
     return M.windows(handle, "piprompt")[1] or error("未找到提示缓冲区")
 end
@@ -85,9 +142,15 @@ function M.submit(handle, text, times)
     handle.live(SUBMIT, { text, times or 1 })
 end
 
+--- 输出区原文；面板隐藏时返回空串，便于失败信息不再次报错。
+local function snapshot(handle)
+    local ok, view = pcall(M.output, handle)
+    return ok and view.text or ""
+end
+
 --- 在超时时间内等待界面状态，失败时打印输出区原文。
 function M.wait_for(handle, label, condition)
-    assert(vim.wait(handle.timeout, condition, 20), label .. "\n" .. (M.output(handle).text or ""))
+    assert(vim.wait(handle.timeout, condition, 20), label .. "\n" .. snapshot(handle))
     print("PASS " .. label)
 end
 

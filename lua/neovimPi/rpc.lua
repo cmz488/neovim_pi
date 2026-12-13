@@ -21,7 +21,7 @@ function M.split(partial, chunk, on_line)
 end
 
 --- 建立一条连接的协议状态。
----@param handlers { send: fun(line: string), on_event: fun(record: table), on_protocol_error: fun(message: string) }
+---@param handlers { send: fun(line: string): boolean?, on_event: fun(record: table), on_protocol_error: fun(message: string) }
 ---@return table rpc
 function M.new(handlers)
     return { handlers = handlers, calls = {}, partial = "", sequence = 0 }
@@ -36,8 +36,25 @@ function M.command(rpc, command, callback)
     rpc.sequence = rpc.sequence + 1
     command.id = "nvim-pi-" .. rpc.sequence
     rpc.calls[command.id] = callback
-    rpc.handlers.send(vim.json.encode(command) .. "\n")
+    local sent = rpc.handlers.send(vim.json.encode(command) .. "\n")
+    if sent == false then
+        -- 与正常响应一样，等调用方记下请求编号后再处理失败。关闭或取消仍可作废它。
+        local id = command.id
+        vim.schedule(function()
+            if rpc.calls[id] ~= callback then return end
+            rpc.calls[id] = nil
+            callback({ id = id, type = "response", command = command.type,
+                success = false, error = "无法写入 pi" })
+        end)
+    end
     return command.id
+end
+
+--- 丢弃一个未完成的请求，它的迟到响应不再回到回调。
+---@param rpc table
+---@param id string|nil
+function M.cancel(rpc, id)
+    if id then rpc.calls[id] = nil end
 end
 
 --- 按记录类型分流：命令响应回到对应请求，其余作为会话事件。
@@ -67,6 +84,13 @@ function M.feed(rpc, chunk)
     rpc.partial = M.split(rpc.partial, chunk, function(line)
         handle_record(rpc, line)
     end)
+end
+
+--- 向 pi 写一条记录（扩展 UI 答复等）。
+---@param rpc table
+---@param record table
+function M.write(rpc, record)
+    return rpc.handlers.send(vim.json.encode(record) .. "\n") ~= false
 end
 
 --- 丢弃未完成的请求，进程退出或更换会话后不再应用旧回包。

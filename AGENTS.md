@@ -12,7 +12,7 @@
 
 ## 架构铁律
 
-**Neovim 负责窗口、缓冲区与原生输入。pi 的 RPC 进程负责 Agent 的全部能力。**
+**Neovim 负责窗口、缓冲区与原生输入。pi 的 RPC 进程负责 Agent 的全部能力。** 插件不启动嵌入式终端、不转发终端按键、不开输入套接字，也不加载插件专属 pi 扩展；这些旧路径已移除。
 
 插件以项目目录为工作目录启动 `pi --mode rpc`，只通过标准输入输出的 JSONL 记录通信。模型认证、工具执行、会话存储与分支、扩展、skills、压缩和重试均由 pi 管理。插件只维护界面与交互所需的状态，不复制 pi 的会话数据。
 
@@ -36,13 +36,40 @@ tests/          面板、协议与真实 pi 的测试
 
 ## 开发
 
-- 运行只要求 Neovim 0.10+ 和 PATH 中的 `pi` CLI。无需安装其他 Neovim 插件。
-- 在仓库根目录运行以下两组测试。两者都在附加 UI 的嵌入式 Neovim 中驱动插件，在本地拦截模型请求，不依赖用户凭据。
-  `tests/p1/run.lua` 用本地 RPC 替身重放分片、乱序与失败；`tests/p1/real.lua` 用离线 pi 加测试扩展接收提示。
+- 运行只要求 Neovim 0.10+ 和 PATH 中的 `pi` CLI；无需安装其他 Neovim 插件，测试的额外依赖见下条。
+- 在仓库根目录运行以下二十六组测试。多数在附加 UI 的嵌入式 Neovim 中驱动插件，其余在本进程内接管 `jobstart`、嵌入离线 pi、加载本机 blink.cmp，或在 `/tmp` 隔离环境用真实 `vim.pack` 从仓库 HEAD 安装并覆盖当前工作区文件；全部在本地拦截模型请求，不依赖用户凭据，也不修改用户配置。`acceptance.lua` 是统一验收入口（RPC 重放 + 离线真实 pi），`packInstall.lua` 在 `/tmp` 隔离 XDG 环境里验收安装与四个公开命令。
+  `tests/p1/run.lua` 用本地 RPC 替身重放分片、乱序与失败；`tests/p1/real.lua` 用离线 pi 加测试扩展接收提示；`tests/p1/projects.lua` 用两个隔离项目实测切换、隐藏、退出与崩溃重启；`tests/p1/isolation.lua` 重启后手动投递旧进程回调，断言新会话不受影响；`tests/p1/prompt.lua` 用真实按键覆盖多行编辑、确认与超时、中断和输入框恢复；`tests/p1/history.lua` 覆盖会话历史分类、分页与阅读位置、实时交错、重入与旧会话隔离；`tests/p1/markdown.lua` 在界面里覆盖 Markdown 块级样式、流式围栏收尾、宽窄重排、原文复制与降级；`tests/p1/folding.lua` 覆盖执行过程摘要、工具分组计数去重、层级展开与阅读位置；`tests/p1/tools.lua` 覆盖工具参数、执行中增量、最终结果、失败原因、并行乱序归位、编辑差异与窄窗截断；`tests/p1/status.lua` 覆盖面板状态栏的状态切换、缺失数据、窄窗与重启隔离；`tests/p1/candidates.lua` 覆盖 @ 候选查询、接受替换、过期失效与路径/选区插入；`tests/p1/commands.lua` 覆盖命令发现、`/` 与 `/skill:` 过滤、过期响应和内置操作拦截；`tests/p1/realCommands.lua` 用离线 pi 加测试扩展验证发现与执行；`tests/p1/blink.lua` 验证 blink.cmp 候选源与原生接口语义一致，并实际加载本机 blink（未安装时打印 SKIP）；`tests/p1/dialog.lua`/`realDialog.lua` 覆盖 select/confirm 弹窗；`tests/p1/textDialog.lua`/`realText.lua` 覆盖输入与多行编辑；`tests/p1/extUi.lua`/`realUi.lua` 覆盖通知、状态、组件与编辑器写入；`tests/p1/picker.lua`/`realModel.lua` 覆盖模型与思考级别菜单；`tests/p1/sessions.lua`/`realSessions.lua` 覆盖会话、树、分支与压缩；`tests/p1/acceptance.lua` 是统一验收入口；`tests/p1/packInstall.lua` 在 `/tmp` 用真实 `vim.pack` 从仓库 HEAD 安装并覆盖工作区后跑面板验收；`tests/p1/stub.lua` 提供进程边界替身。
+
+- 依赖：Neovim 0.10+（`vim.pack` 安装验收需要 0.12+）、PATH 中的 `pi`（离线测试用 `--offline --no-session --no-tools --no-mcp`）；`node` 用于 RPC 替身与离线扩展；`packInstall.lua` 还需要 `git`（只读克隆既有仓库 HEAD）与 `rsync`。
+- 隔离边界：外层建议手动把 `HOME`/`XDG_*`/`PI_CODING_AGENT_DIR` 指到 `/tmp` 后再运行；RPC 替身用例在本进程接管 `jobstart`/包装 `pi`，不读环境；离线真实 pi 用例由 harness（`clear_env`）仅为 pi 子进程设置 `HOME` 与 `PI_CODING_AGENT_DIR`；`packInstall.lua` 为安装子进程显式设置 `HOME`/`XDG_*`/`PI_CODING_AGENT_DIR` 到 `/tmp` 的临时目录，并把当前工作区覆盖进隔离安装目录，不建临时 git 仓库也不提交。所有用例都不读用户凭据、不调用模型、不写用户配置、锁文件或插件目录。`blink.lua` 的集成检查读取当前 `HOME` 下的 blink.cmp，隔离 `HOME` 时打印 SKIP。
 
 ```sh
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/run.lua
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/real.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/projects.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/isolation.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/prompt.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/history.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/markdown.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/folding.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/tools.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/status.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/candidates.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/commands.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/realCommands.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/blink.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/dialog.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/realDialog.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/textDialog.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/realText.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/extUi.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/realUi.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/picker.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/realModel.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/sessions.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/realSessions.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/acceptance.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/packInstall.lua
 ```
 
 ## 路线

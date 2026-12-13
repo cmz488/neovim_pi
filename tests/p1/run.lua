@@ -64,7 +64,8 @@ local function check_layout()
     wait_for("从项目目录以 rpc 模式启动 pi", function()
         if vim.fn.filereadable(DIR .. "/launch.txt") == 0 then return false end
         local launch = vim.fn.readfile(DIR .. "/launch.txt")
-        return launch[1] == REAL and launch[2]:find("--mode rpc", 1, true) ~= nil
+        -- 替身分两次写 pwd 与参数，第二次落盘前第二行可能还不存在
+        return launch[1] == REAL and launch[2] ~= nil and launch[2]:find("--mode rpc", 1, true) ~= nil
     end)
     wait_for("stderr 与协议记录分开呈现", function()
         return output().text:find("[stderr] 启动日志：替身已就绪", 1, true) ~= nil
@@ -101,6 +102,30 @@ local function check_failure()
     end)
     assert(draft().text == "拒绝这条", "命令失败后丢失草稿")
     assert(#sent_prompts() == 2, "失败重发被视为重复请求")
+    assert(not output().text:find("> 拒绝这条", 1, true), "被拒绝的提示仍被记成已发出\n" .. output().text)
+    print("PASS 被拒绝的提示不写入输出区")
+end
+
+-- 崩溃后重启：内容保留、不重复、回复落在新 banner 之后
+local function check_restart()
+    submit("崩溃一下")
+    wait_for("流式途中崩溃后追加退出原因", function()
+        return output().text:find("[退出] pi 退出，状态码 3", 1, true) ~= nil
+    end)
+    assert(output().text:find("崩前片段", 1, true), "崩溃前的正文没有保留")
+    pi.command("PiChat")
+    wait_for("进程退出后重启", function()
+        return select(2, output().text:gsub("pi 已连接", "")) == 2
+    end)
+    local base = #output().text
+    submit("重启后再来一次")
+    wait_for("重启后的回复", function()
+        return output().text:sub(base):find("第二段收尾。", 1, true) ~= nil
+    end)
+    local after = output().text:sub(base)
+    assert(select(2, after:gsub("第二段收尾。", "")) == 1, "重启后正文重复\n" .. after)
+    assert(select(2, output().text:gsub("崩前片段", "")) == 1, "重启清掉或复制了崩溃前的内容\n" .. output().text)
+    print("PASS 崩溃后重启保留内容并继续对话")
 end
 
 local function check_hide()
@@ -114,11 +139,49 @@ local function check_hide()
     print("PASS 隐藏后保留进程、内容和草稿")
 end
 
+-- 分片与乱序边界：增量先于 message_start、CRLF 跨分片、同批全文加半条
+local function check_replay_edges()
+    local base = #output().text
+    submit("乱序到达")
+    wait_for("增量先于 message_start 到达", function()
+        return output().text:sub(base):find("先到后到", 1, true) ~= nil
+    end)
+    wait_for("乱序回复后清空草稿", function() return draft().text == "" end)
+    local body = output().text:sub(base)
+    assert(select(2, body:gsub("先到后到", "")) == 1, "最终正文重复\n" .. body)
+    assert(select(2, body:gsub("先到", "")) == 1, "乱序到达留下重复的半截正文\n" .. body)
+    print("PASS 增量先于 message_start 时正文不重复")
+
+    base = #output().text
+    submit("跨分片换行")
+    wait_for("CRLF 跨分片的记录", function()
+        return output().text:sub(base):find("换行正常", 1, true) ~= nil
+    end)
+    wait_for("跨分片回复后清空草稿", function() return draft().text == "" end)
+    body = output().text:sub(base)
+    assert(not body:find("[错误]", 1, true), "把 CRLF 跨分片的记录当成坏记录\n" .. body)
+    assert(select(2, body:gsub("换行正常", "")) == 1, "CRLF 跨分片的正文重复\n" .. body)
+    print("PASS CRLF 跨分片仍是一条记录")
+
+    base = #output().text
+    submit("同批半条")
+    wait_for("同批完整记录加半条记录", function()
+        return output().text:sub(base):find("半条拼回", 1, true) ~= nil
+    end)
+    wait_for("半条记录后清空草稿", function() return draft().text == "" end)
+    body = output().text:sub(base)
+    assert(not body:find("[错误]", 1, true), "把半条记录当成坏记录\n" .. body)
+    assert(select(2, body:gsub("半条拼回", "")) == 1, "半条记录拼回的正文重复\n" .. body)
+    print("PASS 同批完整记录与半条记录拼回")
+end
+
 local function run()
     check_layout()
     check_stream()
     check_failure()
     check_hide()
+    check_replay_edges()
+    check_restart()
     pi.command("PiQuit")
     assert(#windows("pioutput") == 0 and #windows("piprompt") == 0, "PiQuit 后仍有面板窗口")
     print("PASS PiQuit 关闭面板")
