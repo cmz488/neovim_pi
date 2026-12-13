@@ -59,6 +59,12 @@ local function wait_for(label, condition) return harness.wait_for(pi, label, con
 vim.opt.runtimepath:prepend(ROOT)
 local command_module = require("neovimPi.commands")
 
+-- 插件接到 RPC 的内置命令：真实 pi 的 get_commands 不返回它们
+local BUILTINS = {
+    "model", "thinking", "new", "resume", "session",
+    "tree", "fork", "clone", "compact",
+}
+
 local function command_items(prefix)
     return pi.live([[
         local result = {}
@@ -73,9 +79,12 @@ end
 
 local function run()
     pi.command("PiChat")
-    wait_for("真实 pi 返回命令列表", function()
-        local list = command_items("/")
-        return #list > 0
+    -- 内置命令一启动就在列表里，所以等扩展命令真的到达，而不是等非空
+    wait_for("真实 pi 返回扩展命令", function()
+        for _, item in ipairs(command_items("/")) do
+            if item.name == "echo-args" then return true end
+        end
+        return false
     end)
     local list = command_items("/")
     local names, sources = {}, {}
@@ -94,6 +103,23 @@ local function run()
         if item.source == "skill" then skill_name = command_module.display_name(item) end
     end
     check(skill_name == "skill:演示技能", "技能名自带 skill: 前缀，不重复添加")
+
+    -- 内置命令：真实 pi 不把它们放进 get_commands，要插件自己并进来
+    for _, name in ipairs(BUILTINS) do
+        check(names[name] == true, "真实候选里有内置 /" .. name)
+    end
+    for _, name in ipairs(BUILTINS) do
+        check(sources[name] == "builtin", "内置 /" .. name .. " 的来源标记是 builtin")
+    end
+    local described = 0
+    for _, item in ipairs(list) do
+        if sources[item.name] == "builtin" and type(item.description) == "string" and item.description ~= "" then
+            described = described + 1
+        end
+    end
+    check(described == #BUILTINS, "每条内置命令都带说明")
+    local only_builtin = command_items("/mo")
+    check(#only_builtin == 1 and only_builtin[1].name == "model", "前缀 /mo 收窄到内置 /model")
 
     local function logged()
         if vim.fn.filereadable(LOG) == 0 then return {} end
@@ -139,6 +165,22 @@ local function run()
         return false
     end)
     check(not output():find("命令 prompt 失败", 1, true), "技能命令没有被 pi 拒绝")
+    -- 内置命令：回车走 RPC，不作为提示发给 pi
+    local before_builtin = #logged()
+    harness.submit(pi, "/model")
+    wait_for("内置 /model 打开模型菜单流程", function()
+        return output():find("模型", 1, true) ~= nil
+    end)
+    check(not output():find("是内置操作，需要在 pi 界面里执行", 1, true),
+        "内置 /model 不再提示需要在 pi 界面执行")
+    vim.wait(300)
+    check(#logged() == before_builtin, "内置 /model 没有作为提示发给 pi")
+
+    harness.submit(pi, "/new")
+    wait_for("内置 /new 新建会话", function()
+        return output():find("已新建会话", 1, true) ~= nil
+    end)
+    check(#logged() == before_builtin, "内置 /new 没有作为提示发给 pi")
 end
 
 local ok, err = xpcall(run, debug.traceback)

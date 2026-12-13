@@ -141,7 +141,7 @@ local function check_missing()
     check(count_of(text, "·") == 0, "没有内容时不留分隔符")
 end
 
--- 状态片段：主题组与图标由运行状态决定，宽度不够时先缩装饰再丢字段
+-- 状态片段：主题组与图标由运行状态决定，宽度不够时先缩装饰、再压文本，最后才丢字段
 local function check_segments()
     local status = require("neovimPi.status")
     local config = require("neovimPi.config")
@@ -177,23 +177,55 @@ local function check_segments()
     check(vim.tbl_contains(groups, "PiMuted"), "模型与上下文用次要色")
     check(vim.tbl_contains(groups, "PiBorder"), "分隔符用边线色")
 
-    -- 31 列：先缩装饰与空格，状态、模型、思考全部保留
+    -- 31 列：先缩装饰与空格，再压缩标签；四个字段都还在
     local narrow_pieces = status.segments(full, 31, {})
     local narrow = joined(narrow_pieces)
     check(narrow:find("等待输入", 1, true) ~= nil, "31 列保住运行状态")
     check(narrow:find("模型乙", 1, true) ~= nil, "31 列保住模型")
     check(narrow:find("思考 high", 1, true) ~= nil, "31 列保住思考级别")
-    check(narrow:find("上下文", 1, true) == nil, "31 列先丢上下文")
+    check(narrow:find("30%", 1, true) ~= nil, "31 列把上下文压成百分比")
+    check(narrow:find("上下文", 1, true) == nil, "压缩时先去掉上下文标签")
     check(narrow:find("●", 1, true) == nil, "缩装饰时先去掉状态字形")
     check(vim.fn.strdisplaywidth(narrow) <= 31, "31 列的片段不超宽")
     check(narrow == status.format(full, 31, {}), "片段与纯文本一致")
     check(#status.segments(full, 12, {}) == 1, "极窄时只留运行状态")
 
     -- 扩展设置的状态排在后面，同样带主题组
-    local extra = status.segments({ state = "idle" }, 60, { { text = "扩展状态", priority = 2 } })
+    local extra = status.segments({ state = "idle" }, 60, { { text = "扩展状态", priority = 5 } })
     local last = extra[#extra]
     check(#extra == 3 and last.text:find("扩展状态", 1, true) ~= nil and last.group == "PiMuted",
         "扩展状态跟在状态后面")
+
+    -- 控制码：扩展状态常带 ANSI 颜色，直接写进状态栏会画成 ^[[38;5;2m
+    check(status.sanitize("\27[38;5;2mLSP Active: cpp\27[39m") == "LSP Active: cpp", "清掉 ANSI 颜色码")
+    check(status.sanitize("\27]0;标题\7正文") == "正文", "清掉终端标题序列")
+
+    -- 长模型名与 ANSI 扩展：宽窗保全文，窄窗压模型而不丢核心字段
+    local long = { state = "waiting", model = "claude-sonnet-4-5-20250929", thinking = "high",
+        context = { percent = 42 } }
+    local ansi_extra = { { text = "\27[38;5;2mLSP Active: cpp\27[39m", priority = 5 } }
+
+    local wide = status.format(long, 120, ansi_extra)
+    check(wide:find("claude-sonnet-4-5-20250929", 1, true) ~= nil, "宽窗用 pi 返回的完整模型名")
+    check(wide:find("LSP Active: cpp", 1, true) ~= nil, "宽窗保留扩展状态")
+    check(wide:find("\27", 1, true) == nil and wide:find("^[", 1, true) == nil, "状态栏里没有控制码")
+
+    local packed = status.format(long, 68, ansi_extra)
+    for _, item in ipairs({ { text = ansi_extra[1].text }, { text = ansi_extra[1].text, priority = 2 } }) do
+        check(status.format(long, 68, { item }) == packed, "未指定或旧版扩展优先级不挤掉核心信息")
+    end
+    check(packed:find("claude-sonnet-4-5-20250929", 1, true) ~= nil, "68 列仍用完整模型名")
+    check(packed:find("思考 high", 1, true) ~= nil, "68 列仍有思考级别")
+    check(packed:find("上下文 42%", 1, true) ~= nil, "68 列仍有上下文")
+    check(packed:find("LSP", 1, true) == nil, "扩展不挤占核心字段")
+
+    local tight = status.format(long, 48, ansi_extra)
+    check(tight:find("claude-sonnet-4", 1, true) ~= nil, "48 列压缩长模型名")
+    check(tight:find("20250929", 1, true) == nil, "压缩后去掉日期尾巴")
+    check(tight:find("思考 high", 1, true) ~= nil, "压缩后仍保留思考级别")
+    check(tight:find("42%", 1, true) ~= nil, "压缩后仍保留上下文")
+    check(status.field_count(long, 48, ansi_extra) == 4, "48 列四个核心字段一个不少")
+    check(vim.fn.strdisplaywidth(tight) <= 48, "48 列不超宽")
 
     -- 标签与状态共用一行：只有不会挤掉真实字段时才并排
     local full_bar = { state = "waiting", model = "模型乙", thinking = "high", context = { percent = 30 } }
@@ -201,9 +233,10 @@ local function check_segments()
     local roomy_limit, roomy_keep = status.shared_width(80, 10, 1, fields)
     check(roomy_keep and roomy_limit == 69, "够宽时标签与状态并排")
     check(fields(roomy_limit) == 4 and fields(80) == 4, "并排时字段一个不少")
-    local tight_limit, tight_keep = status.shared_width(51, 10, 1, fields)
-    check(not tight_keep and tight_limit == 51, "标签会挤掉字段时让位")
-    check(fields(tight_limit) > fields(40), "让位后多留下真实字段")
+    -- 39 列：并排后只剩 28 列，放不下全部四个字段，标签让位
+    local tight_limit, tight_keep = status.shared_width(39, 10, 1, fields)
+    check(not tight_keep and tight_limit == 39, "标签会挤掉字段时让位")
+    check(fields(tight_limit) > fields(28), "让位后多留下真实字段")
     local zero_limit, zero_keep = status.shared_width(6, 10, 1, fields)
     check(not zero_keep and zero_limit == 6, "没有列数给标签时也不算出负值")
 end
@@ -528,20 +561,21 @@ end
 -- 窄窗仍可读，且不遮挡草稿、不改动其他窗口
 local function check_narrow()
     local job = reset()
+    local win = prompt_win()
+    -- 先缩窗口再回状态，确保面板按 20 列重新排版
+    api.nvim_win_set_width(win, 20)
+    vim.wait(80)
     answer(job, "get_state", { model = { name = "一个很长很长的模型名称" }, thinkingLevel = "medium", messageCount = 1 })
     answer(job, "get_session_stats", { contextUsage = { tokens = 60000, contextWindow = 200000, percent = 30 } })
-    local win = prompt_win()
     local before_lines = api.nvim_buf_line_count(api.nvim_win_get_buf(win))
     local editor_win
     for _, candidate in ipairs(api.nvim_tabpage_list_wins(0)) do
         if vim.bo[api.nvim_win_get_buf(candidate)].filetype == "" then editor_win = candidate end
     end
     local editor_status = vim.wo[editor_win].statusline
-    api.nvim_win_set_width(win, 20)
-    vim.wait(80)
     local text = statusline()
     check(text:find("等待输入", 1, true) ~= nil, "窄窗仍保留运行状态")
-    check(vim.fn.strdisplaywidth(text) <= 24, "窄窗状态栏不超宽")
+    check(vim.fn.strdisplaywidth(text) <= 20, "窄窗状态栏不超宽")
     check(api.nvim_buf_line_count(api.nvim_win_get_buf(win)) == before_lines, "状态栏不占用草稿行")
     check(vim.wo[editor_win].statusline == editor_status, "不改动其他窗口的状态栏")
     check(vim.wo[win].winfixheight == true, "输入框保持固定高度")

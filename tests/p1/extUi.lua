@@ -126,6 +126,39 @@ local function check_status()
     check(#replies(job) == 0, "状态更新不发送答复")
 end
 
+-- 扩展状态常带 ANSI 颜色码：控制码不能进状态栏，也不能挤掉核心字段
+local function check_status_control_codes()
+    local job = reset()
+    local win = prompt_win()
+    api.nvim_win_set_width(win, 68)
+    vim.wait(40)
+    request(job, {
+        type = "extension_ui_request", id = "cc1", method = "setStatus", statusKey = "lsp",
+        statusText = "\27[38;5;2mLSP Active: cpp\27[39m",
+    })
+    local raw = statusline(win)
+    check(raw:find("\27", 1, true) == nil, "状态栏里没有 ESC 控制码")
+    check(raw:find("LSP Active: cpp", 1, true) ~= nil, "去掉控制码后保留扩展文字")
+    local session = candidates.session_for(prompt_buf())
+    assert(session ~= nil, "找到会话")
+    local parts = ui.status_parts(session)
+    check(#parts == 1 and parts[1].text == "LSP Active: cpp", "扩展状态按纯文本保存")
+    check(parts[1].priority > 4, "扩展状态优先级排在模型、思考、上下文之后")
+
+    -- 多个扩展按设置顺序排队，后来的优先级更低
+    request(job, { type = "extension_ui_request", id = "cc2", method = "setStatus", statusKey = "build", statusText = "编译中" })
+    parts = ui.status_parts(session)
+    check(#parts == 2 and parts[2].priority > parts[1].priority, "多个扩展按设置顺序排优先级")
+
+    -- 只有控制码的状态等于没有状态，不能留下空字段与分隔符
+    request(job, {
+        type = "extension_ui_request", id = "cc3", method = "setStatus", statusKey = "empty",
+        statusText = "\27[31m\27[39m",
+    })
+    parts = ui.status_parts(session)
+    check(#parts == 2, "控制码清掉后为空的状态不入队")
+end
+
 -- 组件按 key 替换、按位置显示、撤销后消失，缓冲区内容保持原样
 local function check_widget()
     local job = reset()
@@ -399,6 +432,7 @@ end
 local function run()
     check_notify()
     check_status()
+    check_status_control_codes()
     check_widget()
     check_widget_follow()
     check_widget_replace()

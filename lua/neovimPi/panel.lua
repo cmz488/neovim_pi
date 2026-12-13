@@ -409,6 +409,10 @@ local function decorate_prompt(session, win)
     local limit, keep_label = status.shared_width(inside, label_width, gap, function(width)
         return status.field_count(session.status, width, parts)
     end)
+    -- 标签只在不会逼着压缩真实字段时才留下
+    if keep_label and status.compressed(session.status, limit, parts) then
+        limit, keep_label = inside, false
+    end
     local pieces = status.segments(session.status, limit, parts)
     vim.wo[win].winbar = shared_edge(keep_label and label or nil, "PiPrompt", pieces)
     -- 状态栏交回全局：全局状态栏按当前窗口取值，留着就是全屏铺开的一条边线

@@ -530,6 +530,40 @@ local function check_chinese_columns()
     check(api.nvim_win_get_cursor(0)[2] == #"看 @子目录/深.md" - 1, "光标停在中文文件名末尾")
 end
 
+-- 原生补全里的内置命令：get_commands 未回包也能选，接受只填草稿、回车走 RPC
+local function check_builtin_completion()
+    -- reset 不回应 get_commands：只剩插件自己并进来的内置命令
+    local job = reset()
+    local buf = prompt_buf()
+    set_draft("/mo ")
+    api.nvim_win_set_cursor(prompt_win(), { 1, #"/mo" })
+    check(candidates.omnifunc(1, "") == 1, "内置命令的原生补全从斜杠之后开始")
+    local items = candidates.omnifunc(0, "mo")
+    check(#items == 1 and items[1].word == "model", "未回包时 /model 仍可原生补全")
+    check(items[1].menu ~= nil and items[1].menu:find("builtin", 1, true) ~= nil,
+        "内置命令的菜单标明来源")
+
+    local narrow = vim.b[buf].pi_commands("/new")
+    check(#narrow == 1 and narrow[1].name == "new", "统一接口能查内置 /new 与 /fork")
+    check(#vim.b[buf].pi_commands("/sk") == 0, "内置命令不污染技能前缀")
+
+    -- 真实按键：Ctrl-X Ctrl-O 接受后只写草稿，不发送
+    set_draft("")
+    api.nvim_set_current_win(prompt_win())
+    api.nvim_win_set_cursor(prompt_win(), { 1, 0 })
+    keys("i/mo\24\15\25<Esc>")
+    vim.wait(120)
+    check(draft() == "/model ", "真实补全接受内置命令后只填草稿")
+    check(#prompts(job) == 0, "接受内置命令不发送提示")
+
+    -- 回车走 picker 的状态 RPC，不发提示
+    local before = #stub.of_type(S, job, "get_state")
+    keys("i<CR><Esc>")
+    vim.wait(80)
+    check(#prompts(job) == 0, "内置命令回车不发提示")
+    check(#stub.of_type(S, job, "get_state") == before + 1, "内置命令回车先读状态")
+end
+
 local function run()
     check_query()
     check_context_boundary()
@@ -553,6 +587,7 @@ local function run()
     check_cursor_snapshot()
     check_cross_type_stale()
     check_chinese_columns()
+    check_builtin_completion()
 end
 
 local ok, err = xpcall(run, debug.traceback)

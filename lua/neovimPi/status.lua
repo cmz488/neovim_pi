@@ -8,6 +8,10 @@ local function known(value)
     return value
 end
 
+-- 压缩档的上限：模型名去掉路由与日期后保留可辨认的部分，其余标签按此截断
+local MODEL_MAX = 16
+local LABEL_MAX = 16
+
 local STATE_TEXT = {
     loading = "读取状态",
     idle = "空闲",
@@ -32,6 +36,19 @@ local STATE_GROUP = {
     waiting = "PiAssistant",
     exited = "PiError",
 }
+
+--- 清掉控制码与转义序列：扩展状态常带 ANSI 颜色，写进状态栏会画成 ^[[38;5;2m
+--- 这样的乱码，宽度也会算错。
+---@param text string
+---@return string
+function M.sanitize(text)
+    local out = tostring(text)
+    out = out:gsub("\27%][^\7\27]*\7?", "") -- OSC：ESC ] … BEL
+    out = out:gsub("\27%[[%d;?]*[@-~]", "") -- CSI：颜色与光标控制
+    out = out:gsub("\27.", "") -- 其余两字节转义
+    out = out:gsub("%c", "") -- 残留控制字符
+    return out
+end
 
 --- 新建状态；未取到数据前保持未知。
 ---@return table
@@ -156,43 +173,103 @@ function M.state_glyph(state)
     return STATE_GLYPH[state] or STATE_GLYPH.loading
 end
 
---- 带高亮组的状态片段：状态、模型、思考、上下文与扩展状态。
+--- 按显示宽度截断，超出部分用省略号表示。
+---@param text string
+---@param limit integer
+---@return string
+local function shorten(text, limit)
+    if vim.fn.strdisplaywidth(text) <= limit then return text end
+    local keep, used = {}, 0
+    for index = 1, vim.fn.strchars(text) do
+        local char = vim.fn.strcharpart(text, index - 1, 1)
+        local size = vim.fn.strdisplaywidth(char)
+        if used + size > limit - 1 then break end
+        keep[#keep + 1] = char
+        used = used + size
+    end
+    return table.concat(keep) .. "…"
+end
+
+--- 压缩档的模型名：去掉供应商路由与日期尾巴，仍太长再截断。
+---@param name string
+---@return string
+local function short_model(name)
+    local text = name:gsub("^[%w%-_%.]+/", "")
+    text = text:gsub("%-?%d%d%d%d%-?%d%d%-?%d%d$", "")
+    text = text:gsub("%-?%d%d%d%d%d%d%d%d$", "")
+    text = text:gsub("%-?latest$", "")
+    text = text:gsub("%-+$", "")
+    if text == "" then text = name end
+    return shorten(text, MODEL_MAX)
+end
+
+local CORE_MAX = 4
+
+--- 该状态下的原始片段，压缩档的短文本一并算好。
 ---@param status table
 ---@param extra { text: string, priority: number }[]|nil 扩展设置的状态
----@return { text: string, glyph: string|nil, group: string, priority: number }[]
-function M.parts(status, extra)
-    local parts = {
+---@return table[]
+local function raw_parts(status, extra)
+    local list = {
         { text = M.state_text(status), glyph = M.state_glyph(status.state), group = STATE_GROUP[status.state] or "PiMuted", priority = 1 },
-        { text = status.model, group = "PiMuted", priority = 2 },
+        { text = status.model, group = "PiMuted", priority = 2, kind = "model" },
         { text = status.thinking and ("思考 " .. status.thinking) or nil, group = "PiThinking", priority = 3 },
-        { text = M.context_text(status.context), group = "PiMuted", priority = 4 },
     }
-    for _, part in ipairs(extra or {}) do
-        parts[#parts + 1] = { text = part.text, group = "PiMuted", priority = part.priority or 5 }
+    local context = M.context_text(status.context)
+    if context then
+        -- 百分比自带含义，压缩档只留数值
+        local percent = type(status.context) == "table" and known(status.context.percent) or nil
+        list[#list + 1] = {
+            text = context, group = "PiMuted", priority = 4,
+            short = type(percent) == "number" and ("%d%%"):format(math.floor(percent)) or nil,
+        }
     end
+    for _, part in ipairs(extra or {}) do
+        list[#list + 1] = { text = part.text, group = "PiMuted", priority = math.max(CORE_MAX + 1, tonumber(part.priority) or 0) }
+    end
+    return list
+end
+
+--- 带高亮组的状态片段：状态、模型、思考、上下文与扩展状态。
+--- 每个片段带 `short`：压缩档用的短文本，控制码在这里清掉。
+---@param status table
+---@param extra { text: string, priority: number }[]|nil 扩展设置的状态
+---@return { text: string, short: string, glyph: string|nil, group: string, priority: number }[]
+function M.parts(status, extra)
     local kept = {}
-    for _, part in ipairs(parts) do
-        if part.text and part.text ~= "" then kept[#kept + 1] = part end
+    for _, part in ipairs(raw_parts(status, extra)) do
+        local text = part.text ~= nil and M.sanitize(part.text) or nil
+        if text and text ~= "" then
+            part.text = text
+            if part.kind == "model" then
+                part.short = short_model(text)
+            elseif not part.short or part.short == "" then
+                part.short = shorten(text, LABEL_MAX)
+            end
+            kept[#kept + 1] = part
+        end
     end
     return kept
 end
 
--- 排版档位：依次去掉状态字形、片段空格与分隔符空格，实在放不下才丢真实字段
+-- 排版档位：依次去掉状态字形、片段空格与分隔符两侧空格
 local LEVELS = {
     { glyph = true, padding = true, separator = "·" },
     { glyph = false, padding = true, separator = "·" },
     { glyph = false, padding = "edges", separator = " · " },
     { glyph = false, padding = false, separator = " · " },
+    { glyph = false, padding = false, separator = "·" },
 }
 
 --- 按当前档位给每个片段加图标与空格；量宽与渲染共用这一份规则。
----@param list { text: string, glyph: string|nil }[]
+---@param list { text: string, short: string|nil, glyph: string|nil, group: string }[]
 ---@param level table
+---@param compact boolean|nil 用压缩档的短文本
 ---@return { text: string, group: string }[]
-local function pieces_of(list, level)
+local function pieces_of(list, level, compact)
     local pieces = {}
     for _, part in ipairs(list) do
-        local text = part.text
+        local text = (compact and part.short) or part.text
         if level.glyph and part.glyph and part.glyph ~= "" then text = part.glyph .. " " .. text end
         if level.padding == true then text = " " .. text .. " " end
         pieces[#pieces + 1] = { text = text, group = part.group }
@@ -208,69 +285,100 @@ end
 --- 用当前档位拼成一行纯文本。
 ---@param list table
 ---@param level table
+---@param compact boolean|nil
 ---@return string
-local function compose(list, level)
+local function compose(list, level, compact)
     local texts = {}
-    for _, piece in ipairs(pieces_of(list, level)) do texts[#texts + 1] = piece.text end
+    for _, piece in ipairs(pieces_of(list, level, compact)) do texts[#texts + 1] = piece.text end
     return table.concat(texts, level.separator)
 end
 
---- 最紧凑档位下仍超宽时的字符裁剪。
----@param text string
----@param limit integer
----@return string
-local function clip(text, limit)
-    local keep, used = {}, 0
-    for index = 1, vim.fn.strchars(text) do
-        local char = vim.fn.strcharpart(text, index - 1, 1)
-        local size = vim.fn.strdisplaywidth(char)
-        if used + size > limit - 1 then break end
-        keep[#keep + 1] = char
-        used = used + size
-    end
-    return table.concat(keep) .. "…"
-end
-
---- 选择放得下的档位；都放不下时返回 nil。
+--- 在最紧凑到最宽松的档位间找放得下的拼法。
 ---@param list table
 ---@param limit integer
+---@param compact boolean 是否用压缩文本
 ---@return string|nil text
 ---@return table|nil level
-local function fitting(list, limit)
+local function fit_text(list, limit, compact)
     for _, level in ipairs(LEVELS) do
-        local text = compose(list, level)
+        local text = compose(list, level, compact)
         if vim.fn.strdisplaywidth(text) <= limit then return text, level end
     end
 end
 
---- 按宽度裁剪：先缩装饰与空格，再丢优先级最低的片段。
----@param kept { text: string, glyph: string|nil, group: string, priority: number }[]
+
+--- 核心字段数；扩展再多也不抵一个核心字段。
+---@param list table[]
+---@return integer
+local function core_count(list)
+    local total = 0
+    for _, part in ipairs(list) do
+        if part.priority <= CORE_MAX then total = total + 1 end
+    end
+    return total
+end
+
+--- 丢掉放不下的低优先级片段：先试原文，allow_compact 时再试压缩文本。
+---@param list table[]
+---@param limit integer
+---@param allow_compact boolean
+---@return table[] parts
+---@return string|nil text
+---@return table|nil level
+---@return boolean compact
+local function search(list, limit, allow_compact)
+    local kept = {}
+    for index, part in ipairs(list) do kept[index] = part end
+    local text, level = fit_text(kept, limit, false)
+    local compact = false
+    if not text and allow_compact then
+        compact = true
+        text, level = fit_text(kept, limit, true)
+        if not text then compact = false end
+    end
+    while not text and #kept > 1 do
+        -- 丢掉当前优先级最低的一项，再按同样的顺序重试
+        local drop, at = -1, 1
+        for position, part in ipairs(kept) do
+            if part.priority > drop then drop, at = part.priority, position end
+        end
+        table.remove(kept, at)
+        text, level = fit_text(kept, limit, false)
+        compact = false
+        if not text and allow_compact then
+            text, level = fit_text(kept, limit, true)
+            compact = text ~= nil
+        end
+    end
+    return kept, text, level, compact
+end
+
+--- 按宽度裁剪：先缩装饰与空格，再丢字段；压缩文本只在能多保核心字段时才用。
+---@param kept { text: string, short: string, glyph: string|nil, group: string, priority: number }[]
 ---@param width integer|nil 可用列数
 ---@return table[] parts 保留的片段
 ---@return string text 与状态栏完全一致的纯文本
 ---@return table level 生效的排版档位
+---@return boolean compact 是否用了压缩文本
 local function layout(kept, width)
     local limit = tonumber(width)
-    if not limit then return kept, compose(kept, LEVELS[1]), LEVELS[1] end
-    local text, level = fitting(kept, limit)
-    while not text and #kept > 1 do
-        -- 丢掉当前优先级最低的一项
-        local drop, index = -1, 1
-        for position, part in ipairs(kept) do
-            if part.priority > drop then drop, index = part.priority, position end
-        end
-        table.remove(kept, index)
-        text, level = fitting(kept, limit)
+    if not limit then return kept, compose(kept, LEVELS[1], false), LEVELS[1], false end
+    local plain, plain_text, plain_level = search(kept, limit, false)
+    local short, short_text, short_level = search(kept, limit, true)
+    -- 压缩会让标签变短；只有它真能留下更多核心字段时，才值得这么做
+    if short_text and short_level and (not plain_text or core_count(short) > core_count(plain)) then
+        return short, short_text, short_level, true
     end
-    local smallest = LEVELS[#LEVELS]
-    if text then return kept, text, level end
+    if plain_text and plain_level then return plain, plain_text, plain_level, false end
     -- 只剩状态也压到窗口宽度内，裁剪后只保留首片段
-    local clipped = limit > 4 and clip(compose(kept, smallest), limit) or ""
-    local first = kept[1]
-    return { { text = vim.trim(clipped), group = first and first.group or "PiMuted", priority = 1 } }, clipped, smallest
+    local smallest = LEVELS[#LEVELS]
+    local clipped = limit > 4 and shorten(compose(short, smallest, true), limit) or ""
+    local first = short[1]
+    return { { text = vim.trim(clipped), group = first and first.group or "PiMuted", priority = 1 } }, clipped,
+        smallest, true
 end
 
---- 状态栏文本；窄窗时先缩装饰，再按优先级丢弃低价值片段。
+--- 状态栏文本；窄窗时先缩装饰，再按优先级丢字段，压缩文本只在能多保核心字段时用。
 ---@param status table
 ---@param width integer|nil 可用列数
 ---@param extra { text: string, priority: number }[]|nil 扩展设置的状态
@@ -286,6 +394,16 @@ end
 ---@return integer
 function M.field_count(status, width, extra)
     return #(layout(M.parts(status, extra), width))
+end
+
+--- 该宽度下是不是已经用到压缩文本：标签只在不会逼着压缩真实字段时才并排。
+---@param status table
+---@param width integer|nil 可用列数
+---@param extra { text: string, priority: number }[]|nil 扩展设置的状态
+---@return boolean
+function M.compressed(status, width, extra)
+    local _, _, _, compact = layout(M.parts(status, extra), width)
+    return compact == true
 end
 
 --- 标签与状态共用一行时给状态留的列数：标签只在不会挤掉真实字段时并排。
@@ -309,9 +427,9 @@ end
 ---@return { text: string, group: string }[] pieces
 ---@return string text
 function M.segments(status, width, extra)
-    local parts, text, level = layout(M.parts(status, extra), width)
+    local parts, text, level, compact = layout(M.parts(status, extra), width)
     local out = {}
-    for index, piece in ipairs(pieces_of(parts, level)) do
+    for index, piece in ipairs(pieces_of(parts, level, compact)) do
         if index > 1 then out[#out + 1] = { text = level.separator, group = "PiBorder" } end
         out[#out + 1] = piece
     end

@@ -59,6 +59,23 @@ local function reset()
     return job
 end
 
+--- 回应最近一次 get_commands；failure 为字符串时当失败回包
+local function answer_commands(job, data, failure)
+    local requests = stub.of_type(S, job, "get_commands")
+    local request = requests[#requests]
+    assert(request, "没有向 job " .. job .. " 请求 get_commands")
+    local record = { id = request.id, type = "response", command = "get_commands" }
+    if failure then
+        record.success = false
+        record.error = failure
+    else
+        record.success = true
+        record.data = data
+    end
+    stub.stdout(S, job, stub.record(record))
+    vim.wait(60)
+end
+
 --- 用模块自身查询一次候选，返回 label -> item
 -- blink v2 的 pos.row 从 0 起；这里按真实语义构造 context
 local function query(col, row)
@@ -89,6 +106,12 @@ local function by_label(items)
     return map
 end
 
+local function number_of(map)
+    local count = 0
+    for _ in pairs(map) do count = count + 1 end
+    return count
+end
+
 -- 未装 blink 时原生接口独立可用，源只在提示草稿启用
 local function check_native_only()
     reset()
@@ -100,6 +123,8 @@ local function check_native_only()
 
     local src = source.new({})
     check(src:enabled() == true, "提示草稿里源启用")
+    check(vim.tbl_contains(src:get_trigger_characters(), "/"), "/ 是源的触发字符")
+    check(vim.tbl_contains(src:get_trigger_characters(), "@"), "@ 是源的触发字符")
     local prompt = prompt_win()
     local prompt_buffer = prompt_buf()
     local other = api.nvim_create_buf(true, false)
@@ -181,6 +206,63 @@ local function check_command_items()
     check(chinese.labelDetails.description == "生成发布说明", "中文命令名带描述")
     check(chinese.textEdit.range["end"].character == #"/发", "中文命令词替换范围按字节")
     check(chinese.textEdit.newText == "/发布 ", "中文命令名后补分隔空格")
+end
+
+-- 内置命令：/ 与前缀都给候选，空响应与失败也不丢，重启后仍在
+local function check_builtin_commands()
+    local job = reset()
+    set_draft("/")
+    api.nvim_set_current_win(prompt_win())
+    local all = by_label(query(1))
+    for _, name in ipairs({ "model", "thinking", "new", "resume", "session",
+        "tree", "fork", "clone", "compact" }) do
+        check(all["/" .. name] ~= nil, "/ 菜单里出现内置 /" .. name)
+    end
+    check(all["/fix-tests"] ~= nil, "/ 菜单里同时有模板命令")
+    local model = all["/model"]
+    check(model.kind == 1, "内置命令用 Text kind")
+    check(model.filterText == "model", "内置命令的过滤文本不带斜杠")
+    check(type(model.labelDetails.description) == "string" and model.labelDetails.description ~= "",
+        "内置命令带说明")
+    check(model.textEdit.newText == "/model ", "内置命令接受后补分隔空格")
+    check(model.textEdit.range.start.character == 0 and model.textEdit.range["end"].character == 1,
+        "行首 / 的替换范围只盖住斜杠")
+
+    -- 前缀收窄：只留内置 /model，与模板命令互不干扰
+    set_draft("/mo")
+    local narrowed = by_label(query(3))
+    check(narrowed["/model"] ~= nil and narrowed["/new"] == nil, "前缀收窄到内置 /model")
+    check(by_label(query(3))["/fix-tests"] == nil, "前缀收窄后不再给模板命令")
+
+    -- 空响应：扩展命令清空，内置命令仍在
+    answer_commands(job, { commands = {} })
+    local empty = by_label(query(3))
+    check(empty["/model"] ~= nil and empty["/fix-tests"] == nil, "空响应时只剩内置命令")
+
+    -- 失败：同样不丢内置命令
+    answer_commands(job, "boom", true)
+    local failed = by_label(query(3))
+    check(failed["/model"] ~= nil and failed["/fix-tests"] == nil, "失败时仍给内置命令")
+    local suggestion = candidates.suggestions(candidates.session_for(prompt_buf()), prompt_buf(), 1, 3)
+    check(suggestion ~= nil and #suggestion.items == number_of(failed), "与原生查询给出的候选一致")
+
+    -- 重启：旧列表不残留，内置命令照常
+    stub.exit(S, job, 0)
+    vim.wait(60)
+    vim.cmd("PiChat")
+    local next_job = #S.jobs
+    stub.answer_history(S, next_job, {})
+    vim.wait(40)
+    set_draft("/")
+    local restarted = by_label(query(1))
+    check(restarted["/model"] ~= nil, "重启后内置命令仍可补全")
+    answer_commands(next_job, { commands = {
+        { name = "only-new", description = "新进程命令", source = "extension" },
+    } })
+    local reloaded = by_label(query(1))
+    check(reloaded["/only-new"] ~= nil and reloaded["/model"] ~= nil,
+        "重启后新进程命令与内置命令并存")
+    check(reloaded["/fix-tests"] == nil, "重启后旧进程的模板命令不残留")
 end
 
 -- blink 的插入文本与原生接受写进草稿的内容一致
@@ -373,6 +455,45 @@ local function check_real_blink()
     check(draft() == "/fix-tests ", "blink 真实接受首行命令")
     check(#prompts() == 0, "blink 接受候选不发送提示")
 
+    -- 内置命令：/ 与前缀都能选，接受只填草稿，回车走 RPC
+    local job = reset()
+    set_draft("")
+    api.nvim_set_current_win(prompt_win())
+    api.nvim_win_set_cursor(prompt_win(), { 1, 0 })
+    api.nvim_feedkeys(api.nvim_replace_termcodes("i/", true, false, true), "xt", false)
+    vim.wait(40)
+    local slash = context_module.new({ id = 3, trigger_kind = "manual", initial_trigger_kind = "manual", providers = { "pi" } })
+    local slash_items
+    provider:get_completions(slash, function(items) slash_items = items end)
+    vim.wait(300, function() return slash_items ~= nil end)
+    local slash_labels = {}
+    for _, item in ipairs(slash_items or {}) do slash_labels[item.label] = true end
+    check(slash_labels["/model"] == true and slash_labels["/new"] == true
+        and slash_labels["/fork"] == true, "blink 里只输入 / 就能看到 /model /new /fork")
+    check((slash_items or {})[1] ~= nil and slash_items[1].textEdit.range.start.character == 0,
+        "blink 里 / 的替换范围从行首开始")
+    api.nvim_feedkeys(api.nvim_replace_termcodes("<Esc>", true, false, true), "xt", false)
+
+    set_draft("")
+    blink_cycle("/mo")
+    check(draft() == "/model ", "blink 真实接受内置 /model")
+    check(#prompts() == 0, "blink 接受内置命令不发送提示")
+
+    set_draft("")
+    blink_cycle("/ne")
+    check(draft() == "/new ", "blink 输入前缀后接受内置 /new")
+
+    -- 接受后回车：走 RPC，不发提示
+    set_draft("")
+    blink_cycle("/mo")
+    local before_state = #stub.of_type(S, job, "get_state")
+    api.nvim_set_current_win(prompt_win())
+    api.nvim_win_set_cursor(prompt_win(), { 1, 0 })
+    api.nvim_feedkeys(api.nvim_replace_termcodes("A<CR><Esc>", true, false, true), "xt", false)
+    vim.wait(120)
+    check(#prompts() == 0, "blink 接受内置命令后回车不发提示")
+    check(#stub.of_type(S, job, "get_state") == before_state + 1, "回车走 picker 的状态 RPC")
+
     -- 取消：只弹菜单不接受，草稿保持原样
     set_draft("")
     blink_cycle("/fi", "cancel")
@@ -409,6 +530,7 @@ local function run()
     check_same_text()
     check_file_items()
     check_quick_rewrite()
+    check_builtin_commands()
     check_no_submit()
     check_real_blink()
 end

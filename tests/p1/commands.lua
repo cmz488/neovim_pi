@@ -80,6 +80,28 @@ local SAMPLE = {
     { name = "skill:deploy", description = "部署技能", source = "skill" },
 }
 
+-- 插件已经接到 RPC 的内置命令：get_commands 不返回它们，要插件自己并入候选
+local BUILTINS = {
+    "model", "thinking", "new", "resume", "session",
+    "tree", "fork", "clone", "compact",
+}
+
+local function names_of(list)
+    local names = {}
+    for _, item in ipairs(list) do names[commands.display_name(item)] = item end
+    return names
+end
+
+local function fail_commands(job, error_text)
+    local request = commands_request(job)
+    assert(request, "没有向 job " .. job .. " 请求 get_commands")
+    stub.stdout(S, job, stub.record({
+        id = request.id, type = "response", command = "get_commands", success = false,
+        error = error_text or "boom",
+    }))
+    vim.wait(60)
+end
+
 -- 内置识别：只有完整的命令词才算内置
 local function check_builtin_words()
     check(commands.builtin_of("\n/new") == nil, "第二行的内置命令不会切换会话")
@@ -128,30 +150,32 @@ local function check_command_context()
     check(#prompts(#S.jobs) == 0, "接受候选不发送")
 end
 
--- 发现：保留来源与描述，技能名不重复前缀
+-- 发现：保留来源与描述，技能名不重复前缀；内置命令一起并进来
 local function check_discovery()
     local job = reset()
     answer_commands(job, SAMPLE)
     local items = commands.items(candidates.session_for(prompt_buf()))
-    check(#items == 4, "get_commands 返回全部命令")
-    local by_name = {}
-    for _, item in ipairs(items) do by_name[item.name] = item end
+    check(#items == #SAMPLE + #BUILTINS, "get_commands 的命令与内置命令一起给出")
+    local by_name = names_of(items)
     check(by_name["fix-tests"].source == "prompt" and by_name["fix-tests"].scope == "project",
         "保留提示模板的来源与作用域")
     check(by_name["fix-tests"].description == "修好失败的测试", "保留命令描述")
     check(by_name["发布"].source == "extension" and by_name["发布"].origin == "package",
         "保留扩展命令的来源")
-    check(commands.display_name(by_name["review"]) == "skill:review", "技能补上 skill: 前缀")
-    check(commands.display_name(by_name["skill:deploy"]) == "skill:deploy", "已带前缀的技能不重复添加")
+    check(by_name["skill:review"] ~= nil, "技能补上 skill: 前缀")
+    check(by_name["skill:deploy"] ~= nil, "已带前缀的技能不重复添加")
 end
 
--- 过滤：/ 列出全部，/skill: 只列技能
+-- 过滤：/ 列出全部，/skill: 只列技能，前缀也要能命中内置命令
 local function check_filter()
     local job = reset()
     answer_commands(job, SAMPLE)
     local session = candidates.session_for(prompt_buf())
-    check(#commands.filter(session, "/") == 4, "斜杠列出全部命令")
+    check(#commands.filter(session, "/") == #SAMPLE + #BUILTINS, "斜杠列出全部命令与内置命令")
     check(#commands.filter(session, "/fi") == 1, "按名称前缀过滤")
+    check(#commands.filter(session, "/mo") == 1, "/mo 只命中内置命令")
+    check(#commands.filter(session, "/f") == 2, "/f 同时给出模板命令与内置 /fork")
+    check(#commands.filter(session, "/new") == 1, "/new 能按全名命中")
     local skills = commands.filter(session, "/skill:")
     check(#skills == 2, "/skill: 只列技能")
     local names = {}
@@ -161,18 +185,107 @@ local function check_filter()
     check(#commands.filter(session, "/不存在") == 0, "无匹配返回空列表")
 end
 
--- 空列表：没有命令时补全也不报错
+-- 空列表：没有扩展命令时只剩内置命令
 local function check_empty()
     local job = reset()
     answer_commands(job, {})
     local session = candidates.session_for(prompt_buf())
-    check(#commands.items(session) == 0, "空列表没有命令")
+    check(#commands.items(session) == #BUILTINS, "没有扩展命令时只剩内置命令")
     -- 普通模式光标最多停在最后一个字符上，用带一个字符的草稿发起查询
     set_draft("/x")
     api.nvim_win_set_cursor(prompt_win(), { 1, #"/x" })
     local request = commands.begin(session)
     check(request ~= nil, "空列表也能发起查询")
     check(#commands.query(session, request) == 0, "空列表返回空候选")
+end
+
+-- 内置命令：说明与来源都齐，且只列插件真的接到 RPC 的那些
+local function check_builtin_items()
+    local job = reset()
+    answer_commands(job, SAMPLE)
+    local session = candidates.session_for(prompt_buf())
+    local by_name = names_of(commands.items(session))
+    local picker = require("neovimPi.picker")
+    local sessions = require("neovimPi.sessions")
+    for _, name in ipairs(BUILTINS) do
+        local item = by_name[name]
+        check(item ~= nil, "/" .. name .. " 出现在命令候选里")
+        check(item.source == "builtin", "/" .. name .. " 的来源是内置命令")
+        check(type(item.description) == "string" and item.description ~= "",
+            "/" .. name .. " 带说明")
+    end
+    -- 候选里的每一项内置命令都必须有 RPC 映射，不虚构未支持的命令
+    for name in pairs(names_of(commands.builtin_items())) do
+        check(picker.supports(name) or sessions.supports(name), "/" .. name .. " 确实有 RPC 映射")
+    end
+    -- 同名扩展命令被去重：提交后由插件自己执行，不会走到 pi
+    answer_commands(job, { { name = "model", description = "扩展的 model", source = "extension" } })
+    local model_count = 0
+    local model
+    for _, item in ipairs(commands.items(session)) do
+        if commands.display_name(item) == "model" then
+            model_count = model_count + 1
+            model = item
+        end
+    end
+    check(model_count == 1, "同名扩展命令与内置命令只保留一条")
+    check(model.source == "builtin" and model.description ~= "扩展的 model",
+        "同名时保留内置命令的说明")
+end
+
+-- 失败与未回包：RPC 出问题时内置命令照样可补全、可接受
+local function check_builtin_failure()
+    -- 还没回包（reset 不回应 get_commands）
+    reset()
+    local session = candidates.session_for(prompt_buf())
+    check(#commands.items(session) == #BUILTINS, "get_commands 未回包时先给出内置命令")
+
+    -- 明确失败
+    local job = reset()
+    fail_commands(job, "boom")
+    session = candidates.session_for(prompt_buf())
+    local names = names_of(commands.items(session))
+    check(#commands.items(session) == #BUILTINS, "get_commands 失败时只剩内置命令")
+    check(names.model ~= nil and names.new ~= nil and names.fork ~= nil,
+        "失败时 /model /new /fork 仍可补全")
+    set_draft("/mo")
+    api.nvim_win_set_cursor(prompt_win(), { 1, #"/mo" })
+    local request = commands.begin(session)
+    local items = commands.query(session, request)
+    check(#items == 1 and items[1].name == "model", "失败后仍能查询内置命令")
+    check(commands.accept(session, request, items[1]), "失败后仍能接受内置命令")
+    check(draft() == "/model ", "接受内置命令只改草稿")
+    check(#prompts(job) == 0, "接受内置命令不发送提示")
+end
+
+-- 回车：接受内置候选只填草稿，回车走对应 RPC，不发提示
+local function check_builtin_enter()
+    local job = reset()
+    answer_commands(job, SAMPLE)
+    local session = candidates.session_for(prompt_buf())
+    local function accept_and_enter(prefix, expected)
+        set_draft(prefix)
+        api.nvim_win_set_cursor(prompt_win(), { 1, #prefix })
+        local request = commands.begin(session)
+        assert(request, "没有为 " .. prefix .. " 发起查询")
+        local items = commands.query(session, request)
+        check(#items == 1, prefix .. " 只给出一个候选")
+        check(commands.accept(session, request, items[1]), "接受 " .. prefix .. " 的候选")
+        check(draft() == expected, "接受后草稿符合预期：" .. expected)
+        check(#prompts(job) == 0, "接受 " .. prefix .. " 候选不发送提示")
+        api.nvim_set_current_win(prompt_win())
+        keys("i<CR><Esc>")
+        vim.wait(60)
+        check(#prompts(job) == 0, prefix .. " 回车后不发提示")
+    end
+    accept_and_enter("/new", "/new ")
+    check(#stub.of_type(S, job, "new_session") == 1, "/new 回车走 new_session RPC")
+    accept_and_enter("/fork", "/fork ")
+    check(#stub.of_type(S, job, "get_fork_messages") == 1, "/fork 回车走 get_fork_messages RPC")
+    local before_state = #stub.of_type(S, job, "get_state")
+    accept_and_enter("/model", "/model ")
+    check(#stub.of_type(S, job, "get_state") == before_state + 1,
+        "/model 回车先读状态，走的不是提示")
 end
 
 -- 接受：只改草稿，不发送；中文参数留在原位
@@ -238,17 +351,18 @@ local function check_stale()
     vim.wait(60)
     check(next_job ~= old_job, "重启后是新的进程")
     check(commands_request(next_job) ~= nil, "重启后重新请求命令列表")
-    check(#commands.items(session) == 0, "重启后先前的命令列表已清空")
+    check(#commands.items(session) == #BUILTINS, "重启后先前的扩展命令已清空，只剩内置命令")
     stub.stdout(S, old_job, stub.record({
         id = old_commands.id, type = "response", command = "get_commands", success = true,
         data = { commands = SAMPLE },
     }))
     vim.wait(60)
-    check(#commands.items(session) == 0, "重启前发出的命令响应不会落到新进程")
+    check(#commands.items(session) == #BUILTINS, "重启前发出的命令响应不会落到新进程")
     check(not commands.valid(session, old_request), "重启前发起的请求已失效")
     answer_commands(next_job, { { name = "only-new", description = "新进程命令", source = "extension" } })
-    check(#commands.items(session) == 1 and commands.items(session)[1].name == "only-new",
-        "新进程的命令列表正常生效")
+    local merged = names_of(commands.items(session))
+    check(merged["only-new"] ~= nil and #commands.items(session) == #BUILTINS + 1,
+        "新进程的命令列表正常生效，内置命令不重复并入")
 end
 
 -- 发送：保留参数；内置操作不发送
@@ -487,6 +601,9 @@ local function run()
     check_discovery()
     check_filter()
     check_empty()
+    check_builtin_items()
+    check_builtin_failure()
+    check_builtin_enter()
     check_accept()
     check_skill_accept()
     check_stale()

@@ -38,6 +38,7 @@ local function prompt_window(session)
 end
 
 --- 扩展状态片段，按设置顺序排在状态栏里；越早设置的优先级越高。
+--- 优先级数值越大越先被舍弃：核心字段最大到 4，扩展一律排在它们之后。
 ---@param session table
 ---@return { text: string, priority: number }[]
 function M.status_parts(session)
@@ -47,7 +48,7 @@ function M.status_parts(session)
     for _, key in ipairs(ext.order) do
         local text = ext.statuses[key]
         if type(text) == "string" and text ~= "" then
-            parts[#parts + 1] = { text = text, priority = 2 + #parts * 0.1 }
+            parts[#parts + 1] = { text = text, priority = 5 + #parts * 0.1 }
         end
     end
     return parts
@@ -170,7 +171,9 @@ end
 local function set_status(session, record)
     local ext = state(session)
     local key = record.statusKey or "pi"
+    -- 扩展常带 ANSI 颜色码：存之前清掉，避免 ^[[38;5;2m 这种乱码画进状态栏
     local text = record.statusText
+    if type(text) == "string" then text = vim.trim(require("neovimPi.status").sanitize(text)) end
     if type(text) == "string" and text ~= "" then
         if ext.statuses[key] == nil then ext.order[#ext.order + 1] = key end
         ext.statuses[key] = text
@@ -214,7 +217,10 @@ end
 
 local function set_title(session, record)
     local ext = state(session)
-    ext.title = type(record.title) == "string" and record.title or nil
+    -- 标题与状态同一条通道，控制码一并清掉
+    local title = type(record.title) == "string" and require("neovimPi.status").sanitize(record.title) or nil
+    ext.title = title ~= nil and vim.trim(title) or nil
+    if ext.title == "" then ext.title = nil end
     refresh_panel(session)
 end
 

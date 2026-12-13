@@ -11,21 +11,48 @@ local KIND = {
     stale = function(session, request) return request.generation ~= (session.commands_seq or 0) end,
 }
 
--- 内置操作需要 RPC 映射，直接当聊天发出去不会执行
+-- 内置操作需要 RPC 映射，直接当聊天发出去不会执行。
+-- 表里带 description 的项已由 picker/sessions 接到 RPC，会并入命令候选；
+-- true 只表示需要拦截，仍然没有映射，不能出现在候选里。
 local BUILTIN = {
-    settings = true, model = true, thinking = true, ["scoped-models"] = true,
+    model = { description = "选择模型并切换" },
+    thinking = { description = "设置思考级别" },
+    new = { description = "开一个新会话" },
+    resume = { description = "恢复另一个会话" },
+    session = { description = "恢复另一个会话（同 /resume）" },
+    tree = { description = "浏览会话树并切换分支" },
+    fork = { description = "从之前的用户消息新建分支" },
+    clone = { description = "在当前位置复制当前会话" },
+    compact = { description = "手动压缩会话上下文" },
+    settings = true, ["scoped-models"] = true,
     login = true, logout = true, llama = true,
-    new = true, resume = true, name = true, session = true, tree = true,
-    fork = true, clone = true, compact = true, import = true,
+    name = true, import = true,
     copy = true, export = true, share = true, bug = true,
     trust = true, mcp = true, reload = true, hotkeys = true, changelog = true, quit = true,
 }
 
---- 判断某个斜杠命令是否是已知不可用的内置操作。
+-- 内置命令在候选里的来源标签，与 pi 自己的说法一致
+local BUILTIN_SOURCE = "builtin"
+
+--- 判断某个斜杠命令是否是插件识别的内置操作。
 ---@param name string|nil
 ---@return boolean
 function M.is_builtin(name)
-    return type(name) == "string" and BUILTIN[name] == true
+    return type(name) == "string" and BUILTIN[name] ~= nil
+end
+
+--- 插件已接到 RPC 的内置命令条目；get_commands 只返回扩展命令、提示模板与技能。
+---@return table[]
+function M.builtin_items()
+    local items = {}
+    for name, spec in pairs(BUILTIN) do
+        if type(spec) == "table" then
+            items[#items + 1] = {
+                name = name, description = spec.description, source = BUILTIN_SOURCE,
+            }
+        end
+    end
+    return items
 end
 
 --- 判断一条草稿是否是以内置操作为开头的斜杠命令。
@@ -100,12 +127,30 @@ function M.load(session, process, rpc)
     end)
 end
 
---- 当前会话的命令列表；还没取到时返回空表。
+--- 当前会话的命令列表：已映射的内置命令与 RPC 命令按显示名去重后合并。
+--- get_commands 还没有回包或失败时，内置命令照样可补全。
 ---@param session table
 ---@return table[]
 function M.items(session)
     if not session then return {} end
-    return session.commands or {}
+    local list = {}
+    local seen = {}
+    -- 同名时内置命令优先：草稿提交后由插件自己执行，RPC 那条不会跑
+    for _, item in ipairs(M.builtin_items()) do
+        if not seen[item.name] then
+            seen[item.name] = true
+            list[#list + 1] = item
+        end
+    end
+    for _, item in ipairs(session.commands or {}) do
+        local name = M.display_name(item)
+        if not seen[name] then
+            seen[name] = true
+            list[#list + 1] = item
+        end
+    end
+    table.sort(list, function(left, right) return M.display_name(left) < M.display_name(right) end)
+    return list
 end
 
 --- 按已输入的前缀过滤：/ 列出全部，/skill: 只列技能。

@@ -838,6 +838,147 @@ local function check_global_statusline()
     if not ok then error(err) end
 end
 
+-- 长模型名、真实 ANSI 扩展状态与多个扩展：32/48/68/宽窗逐格读屏，刷新后仍正确
+local function check_status_overflow()
+    local env = {
+        HOME = DIR .. "/home",
+        XDG_CONFIG_HOME = DIR .. "/config",
+        XDG_DATA_HOME = DIR .. "/data",
+        XDG_STATE_HOME = DIR .. "/state",
+        XDG_CACHE_HOME = DIR .. "/cache",
+        PI_CODING_AGENT_DIR = DIR .. "/pi",
+    }
+    vim.fn.mkdir(env.HOME, "p")
+    local h = harness.start({ root = ROOT, cwd = PROJECT, env = env, columns = 160, lines = 30, timeout = 8000 })
+    local ok, err = pcall(function()
+        -- 子进程里的读屏、应答与扩展请求工具
+        h.live([[
+            local root = ...
+            local api = vim.api
+            local module = dofile(root .. "/tests/p1/stub.lua")
+            _G.PI_MODULE = module
+            _G.PI_STUB = module.install()
+            _G.PI_PROMPT = function()
+                for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+                    if vim.bo[api.nvim_win_get_buf(win)].filetype == "piprompt" then return win end
+                end
+            end
+            _G.PI_SCREEN = function()
+                local win = _G.PI_PROMPT()
+                local pos, height, width = api.nvim_win_get_position(win), api.nvim_win_get_height(win),
+                    api.nvim_win_get_width(win)
+                local rows = {}
+                for row = pos[1] + 1, pos[1] + height do
+                    local cells = {}
+                    for column = pos[2] + 1, pos[2] + width do
+                        cells[#cells + 1] = vim.fn.screenstring(row, column)
+                    end
+                    rows[#rows + 1] = table.concat(cells)
+                end
+                return {
+                    rows = rows,
+                    text = table.concat(rows, "\n"),
+                    width = width,
+                    winbar = vim.wo[win].winbar,
+                }
+            end
+            _G.PI_ANSWER = function(kind, data)
+                local module, stub = _G.PI_MODULE, _G.PI_STUB
+                local list = module.of_type(stub, #stub.jobs, kind)
+                local request = list[#list]
+                assert(request, "没有向 pi 请求 " .. kind)
+                module.stdout(stub, #stub.jobs, module.record({
+                    id = request.id, type = "response", command = kind, success = true, data = data,
+                }))
+                vim.wait(80)
+            end
+            _G.PI_REQUEST = function(value)
+                _G.PI_MODULE.stdout(_G.PI_STUB, #_G.PI_STUB.jobs, _G.PI_MODULE.record(value))
+                vim.wait(80)
+            end
+        ]], { ROOT })
+
+        h.live([[
+            vim.o.laststatus = 3
+            vim.cmd("PiChat")
+            dofile((... .. "/tests/p1/stub.lua")).answer_history(_G.PI_STUB, #_G.PI_STUB.jobs, {})
+            vim.wait(80)
+        ]], { ROOT })
+
+        --- 按给定列数排版并逐格读屏。
+        ---@param width integer
+        ---@return table
+        local function screen_at(width)
+            h.live([[
+                local width = ...
+                vim.api.nvim_win_set_width(_G.PI_PROMPT(), width)
+                vim.wait(80)
+                vim.cmd("redraw!")
+            ]], { width })
+            local screen = h.live([[ return _G.PI_SCREEN() ]])
+            check(screen.width == width, ("%d 列窗口真的只有 %d 列"):format(width, width))
+            check(screen.text:find("\27", 1, true) == nil, ("%d 列没有 ESC 控制码"):format(width))
+            check(screen.text:find("^[", 1, true) == nil, ("%d 列没有 ^[ 乱码"):format(width))
+            check(screen.winbar:find("\27", 1, true) == nil, ("%d 列顶栏原文没有控制码"):format(width))
+            check(vim.fn.strdisplaywidth(screen.rows[1]) == width, ("%d 列顶栏铺满窗口"):format(width))
+            check(screen.rows[1]:find("<", 1, true) == nil, ("%d 列顶栏不被截断"):format(width))
+            check(screen.rows[1]:find("等待输入", 1, true) ~= nil, ("%d 列顶栏显示运行状态"):format(width))
+            return screen
+        end
+
+        -- 真实扩展常见的长模型名与 ANSI 彩色状态，外加两个普通扩展
+        h.live([[ _G.PI_ANSWER("get_state", { model = { name = "claude-sonnet-4-5-20250929" },
+            thinkingLevel = "high", messageCount = 1 }) ]])
+        h.live([[ _G.PI_ANSWER("get_session_stats", { contextUsage = { percent = 42 } }) ]])
+        h.live([[ _G.PI_REQUEST({ type = "extension_ui_request", id = "o1", method = "setStatus",
+            statusKey = "lsp", statusText = "\27[38;5;2mLSP Active: cpp\27[39m" }) ]])
+        h.live([[ _G.PI_REQUEST({ type = "extension_ui_request", id = "o2", method = "setStatus",
+            statusKey = "build", statusText = "编译中 3/8" }) ]])
+        h.live([[ _G.PI_REQUEST({ type = "extension_ui_request", id = "o3", method = "setStatus",
+            statusKey = "lint", statusText = "零告警" }) ]])
+
+        local wide = screen_at(120)
+        check(wide.text:find("claude-sonnet-4-5-20250929", 1, true) ~= nil, "宽窗显示完整模型名")
+        check(wide.text:find("思考 high", 1, true) ~= nil, "宽窗显示思考级别")
+        check(wide.text:find("上下文 42%", 1, true) ~= nil, "宽窗显示上下文")
+        check(wide.text:find("LSP Active: cpp", 1, true) ~= nil, "宽窗保留 ANSI 扩展的纯文本")
+        check(wide.text:find("编译中 3/8", 1, true) ~= nil, "宽窗保留第二个扩展")
+        check(wide.text:find("零告警", 1, true) ~= nil, "宽窗保留第三个扩展")
+
+        local mid = screen_at(68)
+        check(mid.text:find("claude-sonnet-4-5-20250929", 1, true) ~= nil, "68 列仍是完整模型名")
+        check(mid.text:find("思考 high", 1, true) ~= nil, "68 列仍显示思考级别")
+        check(mid.text:find("上下文 42%", 1, true) ~= nil, "68 列仍显示上下文")
+        check(mid.text:find("LSP", 1, true) == nil, "68 列扩展先让位，不挤掉核心字段")
+
+        local small = screen_at(48)
+        check(small.text:find("claude-sonnet-4", 1, true) ~= nil, "48 列压缩长模型名")
+        check(small.text:find("20250929", 1, true) == nil, "48 列压缩后不再显示日期尾巴")
+        check(small.text:find("思考 high", 1, true) ~= nil, "48 列仍显示思考级别")
+        check(small.text:find("42%", 1, true) ~= nil, "48 列上下文压成百分比")
+
+        local tiny = screen_at(32)
+        check(tiny.text:find("claude-sonnet-4", 1, true) ~= nil, "32 列仍压缩保留模型")
+
+        -- 刷新：一轮结束后重新取状态，新模型、新思考级别、新上下文，清掉的扩展不再出现
+        h.live([[ _G.PI_REQUEST({ type = "agent_settled", aborted = false }) ]])
+        h.live([[ _G.PI_ANSWER("get_state", { model = { name = "gpt-5-2025-08-07" },
+            thinkingLevel = "medium", messageCount = 2 }) ]])
+        h.live([[ _G.PI_ANSWER("get_session_stats", { contextUsage = { percent = 71 } }) ]])
+        h.live([[ _G.PI_REQUEST({ type = "extension_ui_request", id = "o4", method = "setStatus",
+            statusKey = "lsp" }) ]])
+        local refreshed = screen_at(68)
+        check(refreshed.text:find("gpt-5", 1, true) ~= nil, "刷新后显示新模型")
+        check(refreshed.text:find("claude", 1, true) == nil, "刷新后不残留旧模型")
+        check(refreshed.text:find("思考 medium", 1, true) ~= nil, "刷新后显示新的思考级别")
+        check(refreshed.text:find("上下文 71%", 1, true) ~= nil, "刷新后显示新的上下文")
+        check(refreshed.text:find("LSP", 1, true) == nil, "清除的扩展状态不再出现")
+        check(refreshed.text:find("编译中 3/8", 1, true) ~= nil, "未清除的扩展仍在")
+    end)
+    pcall(harness.stop, h)
+    if not ok then error(err) end
+end
+
 local function run()
     check_config()
     check_groups()
@@ -850,6 +991,7 @@ local function run()
     check_keys()
     check_real_mouse()
     check_global_statusline()
+    check_status_overflow()
 end
 
 local ok, err = xpcall(run, debug.traceback)

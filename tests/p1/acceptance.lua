@@ -229,7 +229,13 @@ local function phase_real()
             return result
         ]], { prefix })
     end
-    harness.wait_for(child, "命令列表", function() return #commands("/") > 0 end)
+    -- 已映射的内置命令一启动就在候选里，所以等扩展命令真的到达，而不是等非空
+    harness.wait_for(child, "命令列表", function()
+        for _, item in ipairs(commands("/")) do
+            if item.name == "accept" then return true end
+        end
+        return false
+    end)
     local names = {}
     for _, item in ipairs(commands("/")) do names[item.name] = true end
     check(names["accept"] == true, "扩展命令进入候选")
