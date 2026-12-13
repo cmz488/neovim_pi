@@ -1,5 +1,9 @@
 -- Markdown 渲染：只产出纯文本行与高亮片段，正文里不出现终端控制符
--- 渲染规则对齐 pi-tui 的 Markdown 组件（块级顺序、列表标记、表格列宽、围栏代码块）
+-- 渲染规则对齐 pi-tui 的 Markdown 组件（块级顺序、列表标记、表格列宽、围栏、代码块与数学）
+local latex = require("neovimPi.latex")
+-- 公式开关的默认值与兜底只在配置模块定义
+local config = require("neovimPi.config")
+
 local M = {}
 
 -- Neovim 的 Lua 没有全局 utf8 库，逐字节解码码点
@@ -23,19 +27,29 @@ local function codes(text)
     end
 end
 
---- 可见宽度：CJK 与全角标点按两列算。
+--- 可见宽度：CJK 与全角按两列算，组合符与零宽字符不占列。
 ---@param text string
 ---@return integer
 function M.width(text)
     local total = 0
-    for code in codes(text) do
-        local wide = (code >= 0x1100 and code <= 0x115F) or (code >= 0x2E80 and code <= 0xA4CF)
-            or (code >= 0xAC00 and code <= 0xD7A3) or (code >= 0xF900 and code <= 0xFAFF)
-            or (code >= 0xFE30 and code <= 0xFE6F) or (code >= 0xFF00 and code <= 0xFF60)
-            or (code >= 0xFFE0 and code <= 0xFFE6) or (code >= 0x1F300 and code <= 0x1F9FF)
-        total = total + (wide and 2 or 1)
-    end
+    for code in codes(text or "") do total = total + latex.char_width(code) end
     return total
+end
+
+--- 按宽度裁剪一行；只用于装饰线，正文不改写。
+---@param text string
+---@param width? integer
+---@return string
+function M.clip(text, width)
+    local limit = math.max(0, width or 0)
+    local used, out = 0, {}
+    for _, char in codes(text) do
+        local size = M.width(char)
+        if used + size > limit then break end
+        out[#out + 1] = char
+        used = used + size
+    end
+    return table.concat(out)
 end
 
 --- 按宽度折行；中文按字断，英文优先在空格处断，长词强制断开。
@@ -94,65 +108,250 @@ function M.split_words(text)
     return pieces
 end
 
--- 行内样式：加粗、斜体、行内代码、删除线、链接
-local INLINE = {
-    { pattern = "%*%*([^%*]+)%*%*", group = "PiMarkdownBold" },
-    { pattern = "__([^_]+)__", group = "PiMarkdownBold" },
-    { pattern = "`([^`]+)`", group = "PiMarkdownCode" },
-    { pattern = "~~([^~]+)~~", group = "PiMarkdownStrike" },
-    { pattern = "%*([^%*]+)%*", group = "PiMarkdownItalic" },
-    { pattern = "_([^_]+)_", group = "PiMarkdownItalic" },
-    { pattern = "%[([^%]]+)%]%b()", group = "PiMarkdownLink" },
+--- 渲染一段数学：失败或不受支持时返回 nil，由调用方保留原文。
+---@param source string
+---@param display boolean
+---@return string|nil
+local function render_math(source, display)
+    local ok, rendered = pcall(latex.render, source, { display = display, width = M.width })
+    if not ok or type(rendered) ~= "string" or rendered == "" then return nil end
+    return rendered
+end
+
+-- 行内扫描的起始字符：转义、行内代码、数学与强调
+local INLINE_START = "[%$\\`%*_~%[]"
+
+--- 找未转义的分隔符：前面连续反斜杠为偶数才算。
+local function find_unescaped(text, needle, from)
+    local at = text:find(needle, from, true)
+    while at do
+        local slashes, probe = 0, at - 1
+        while probe >= 1 and text:sub(probe, probe) == "\\" do
+            slashes = slashes + 1
+            probe = probe - 1
+        end
+        if slashes % 2 == 0 then return at end
+        at = text:find(needle, at + #needle, true)
+    end
+    return nil
+end
+
+--- 行内公式判定：返回 { content, finish }；未闭合或像金额/变量时返回 nil。
+---@param text string
+---@param index integer 起始字节位
+---@return table|nil
+local function match_math(text, index)
+    local tail = text:sub(index)
+    local opening, closing
+    if tail:sub(1, 2) == "$$" then
+        opening, closing = "$$", "$$"
+    elseif tail:sub(1, 2) == "\\(" then
+        opening, closing = "\\(", "\\)"
+    elseif tail:sub(1, 2) == "\\[" then
+        opening, closing = "\\[", "\\]"
+    elseif tail:sub(1, 1) == "$" and tail:match("^%$%s") == nil then
+        opening, closing = "$", "$"
+    else
+        return nil
+    end
+    local content_start = index + #opening
+    local close_at = find_unescaped(text, closing, content_start)
+    if not close_at then return nil end
+    local content = text:sub(content_start, close_at - 1)
+    if opening == "$" then
+        local after = text:sub(close_at + 1)
+        local shell_variable = content:match("^[A-Z_][A-Z0-9_]*[^A-Za-z0-9_%s]?$") ~= nil
+            and after:match("^[A-Za-z_][A-Za-z0-9_]*") ~= nil
+        -- 行内公式不跨行；金额、shell 变量与代码里的 $ 都留给正文
+        if content:match("%s$") or after:match("^%d") or shell_variable or content:find("`", 1, true) then
+            return nil
+        end
+    end
+    if content == "" then return nil end
+    return { content = content, finish = close_at + #closing }
+end
+
+-- 行内强调：与旧版的匹配规则一致，只是改成逐段递归
+local EMPHASIS = {
+    { pattern = "^%*%*([^%*]+)%*%*", group = "PiMarkdownBold" },
+    { pattern = "^__([^_]+)__", group = "PiMarkdownBold" },
+    { pattern = "^~~([^~]+)~~", group = "PiMarkdownStrike" },
+    { pattern = "^%*([^%*]+)%*", group = "PiMarkdownItalic" },
+    { pattern = "^_([^_]+)_", group = "PiMarkdownItalic" },
 }
 
---- 去掉行内标记，返回纯文本与样式片段。
+local scan_inline
+
+local function emit_text(state, text)
+    if text == "" then return end
+    state.parts[#state.parts + 1] = text
+    state.length = state.length + #text
+end
+
+local function emit_styled(state, text, group)
+    local from = state.length
+    emit_text(state, text)
+    if group and state.length > from then
+        state.marks[#state.marks + 1] = { col = from, end_col = state.length, group = group }
+    end
+end
+
+--- 行内代码：连续的同样数量的反引号成对。
+local function match_code(text, index)
+    local ticks = text:match("^(`+)", index)
+    if not ticks then return nil end
+    local from = index + #ticks
+    local close_at = text:find(ticks, from, true)
+    while close_at and text:sub(close_at + #ticks, close_at + #ticks) == "`" do
+        close_at = text:find(ticks, close_at + #ticks + 1, true)
+    end
+    if not close_at then return nil end
+    return { content = text:sub(from, close_at - 1), finish = close_at + #ticks }
+end
+
+--- 认一个行内结构；返回下一个字节位，认不出返回 nil。
+local function try_inline_token(text, index, state, depth)
+    local char = text:sub(index, index)
+    if char == "$" or char == "\\" then
+        local math = match_math(text, index)
+        if math then
+            local rendered = state.render_latex and render_math(math.content, false) or nil
+            if rendered then
+                emit_styled(state, rendered, "PiMath")
+            else
+                emit_styled(state, text:sub(index, math.finish - 1), nil)
+            end
+            return math.finish
+        end
+    end
+    if char == "`" then
+        local span = match_code(text, index)
+        if span then
+            emit_styled(state, span.content, "PiMarkdownCode")
+            return span.finish
+        end
+    end
+    if char == "\\" then
+        local escaped = text:sub(index + 1, index + 1)
+        if escaped ~= "" and escaped:match("[%p]") then
+            emit_text(state, escaped)
+            return index + 2
+        end
+        return nil
+    end
+    if char == "*" or char == "_" or char == "~" then
+        if depth > 4 then return nil end
+        local tail = text:sub(index)
+        for _, rule in ipairs(EMPHASIS) do
+            local _, to, inner = tail:find(rule.pattern)
+            if inner and #inner > 0 then
+                local from = state.length
+                scan_inline(inner, state, depth + 1)
+                if state.length > from then
+                    state.marks[#state.marks + 1] = { col = from, end_col = state.length, group = rule.group }
+                end
+                return index + to
+            end
+        end
+        return nil
+    end
+    if char == "[" then
+        local label = text:match("^%[([^%]]+)%]%b()", index)
+        if label then
+            local whole = text:match("^%[[^%]]+%]%b()", index)
+            emit_styled(state, label, "PiMarkdownLink")
+            return index + #whole
+        end
+        return nil
+    end
+    return nil
+end
+
+--- 扫描一段行内文本，把纯文本与样式片段累积到 state。
+scan_inline = function(text, state, depth)
+    local index, length = 1, #text
+    while index <= length do
+        local char = text:sub(index, index)
+        if char:find(INLINE_START) == nil then
+            local stop = text:find(INLINE_START, index + 1)
+            local chunk = text:sub(index, (stop or length + 1) - 1)
+            emit_text(state, chunk)
+            index = index + #chunk
+        else
+            local next_index = try_inline_token(text, index, state, depth)
+            if next_index then
+                index = next_index
+            else
+                emit_text(state, char)
+                index = index + 1
+            end
+        end
+    end
+end
+
+--- 解析行内标记：转义、行内代码、数学与强调。
+--- 行内公式里的矩阵与堆叠上下标会打出多行，plain 因此可能带换行，写入缓冲区前必须按 \n 拆行。
 ---@param text string
----@param base integer 本行已占用的列数
+---@param base? integer 本行已占用的列数
+---@param options? table 渲染选项，renderLatex 为 false 时保留公式原文
 ---@return string plain
 ---@return table[] marks
-function M.inline(text, base)
-    local plain, marks, offset = text, {}, base or 0
-    for _, rule in ipairs(INLINE) do
-        local position = 1
-        while true do
-            local start_at, end_at, inner = plain:find(rule.pattern, position)
-            if not start_at then break end
-            local before = plain:sub(1, start_at - 1)
-            local after = plain:sub(end_at + 1)
-            local replacement = inner
-            if rule.group == "PiMarkdownLink" then replacement = (inner:match("^(.-)%]%b()$") or inner) end
-            plain = before .. replacement .. after
-            -- extmark 用字节列，中文等多字节字符必须按字节算
-            local col = #before + offset
-            marks[#marks + 1] = { col = col, end_col = col + #replacement, group = rule.group }
-            position = start_at + #replacement
-        end
+function M.inline(text, base, options)
+    local state = {
+        parts = {},
+        length = 0,
+        marks = {},
+        render_latex = not options or options.renderLatex ~= false,
+    }
+    scan_inline(text or "", state, 0)
+    local shift = base or 0
+    local marks = {}
+    for _, mark in ipairs(state.marks) do
+        marks[#marks + 1] = { col = mark.col + shift, end_col = mark.end_col + shift, group = mark.group }
     end
-    return plain, marks
+    return table.concat(state.parts), marks
 end
 
---- 把行内标记整体后移 prefix 的字节长度，并裁到本行范围内。
----@param inline_marks table[] 以整段文本字节列计的标记
----@param shift integer 前缀占用的字节数
----@param line string 实际写入缓冲区的整行
----@return table[]
-local function shift_marks(inline_marks, shift, line)
-    local limit = #line
-    local result = {}
-    for _, mark in ipairs(inline_marks) do
-        local from = math.min(mark.col + (shift or 0), limit)
-        local to = math.min(mark.end_col + (shift or 0), limit)
-        if to > from then
-            result[#result + 1] = { col = from, end_col = to, group = mark.group }
-        end
-    end
-    return result
-end
-
+--- 表行切分：只有不在公式、行内代码与转义里的竖线才算列分隔。
+---@param line string
+---@return string[]
 local function split_row(line)
-    local cells = {}
-    local body = line:gsub("^%s*|", ""):gsub("|%s*$", "")
-    for cell in (body .. "|"):gmatch("(.-)|") do cells[#cells + 1] = vim.trim(cell) end
+    local body = vim.trim(line)
+    local cells, buffer = {}, {}
+    local function flush_cell()
+        cells[#cells + 1] = vim.trim(table.concat(buffer))
+        buffer = {}
+    end
+    local index = 1
+    while index <= #body do
+        local char = body:sub(index, index)
+        local span = nil
+        if char == "$" or char == "\\" then
+            local math = match_math(body, index)
+            if math then span = math.finish end
+        end
+        if not span and char == "`" then
+            local code = match_code(body, index)
+            if code then span = code.finish end
+        end
+        if span then
+            buffer[#buffer + 1] = body:sub(index, span - 1)
+            index = span
+        elseif char == "\\" then
+            buffer[#buffer + 1] = body:sub(index, index + 1)
+            index = index + 2
+        elseif char == "|" then
+            flush_cell()
+            index = index + 1
+        else
+            buffer[#buffer + 1] = char
+            index = index + 1
+        end
+    end
+    if #buffer > 0 then flush_cell() end
+    -- 行首竖线切出的空单元格不是数据
+    if #cells > 0 and body:sub(1, 1) == "|" then table.remove(cells, 1) end
+    if #cells == 0 then cells[1] = "" end
     return cells
 end
 
@@ -160,81 +359,442 @@ local function is_separator(line)
     return line:match("^%s*|?[%s%-:|]+|?%s*$") ~= nil and line:find("%-") ~= nil and line:find("|") ~= nil
 end
 
--- 表格按可用宽度分配列宽，超宽单元格折行；只加分隔，不写补齐空格
-local function render_table(rows, width)
-    local columns = 0
-    for _, row in ipairs(rows) do columns = math.max(columns, #row) end
-    if columns == 0 then return {} end
-    local widths = {}
-    for index = 1, columns do widths[index] = 3 end
-    for _, row in ipairs(rows) do
-        for index = 1, columns do
-            widths[index] = math.max(widths[index], M.width(row[index] or ""))
+--- 一段区间里是否出现表格表头，独立公式不跨越表格。
+local function contains_table_start(source, from, to)
+    for at = from, math.min(to, #source) - 1 do
+        local header, delimiter = source[at] or "", source[at + 1] or ""
+        if is_separator(delimiter) and (header:find("|", 1, true) or delimiter:find("|", 1, true)) then
+            return true
         end
     end
-    local total = 0
-    for index = 1, columns do total = total + widths[index] end
-    total = total + (columns - 1) * 3
+    return false
+end
+
+-- 数学块：$$…$$ 与 \[…\] 必须在行首，缩进不超过三列
+local function find_display_block(source, index, opener, closer)
+    local line = source[index]
+    local indent = line:match("^(%s*)")
+    if #indent > 3 then return nil end
+    local body = line:sub(#indent + 1)
+    if body:sub(1, #opener) ~= opener then return nil end
+    local rest = body:sub(#opener + 1)
+    local escaped_closer = vim.pesc(closer)
+    local same_line = rest:match("^(.-)" .. escaped_closer .. "%s*$")
+    if same_line then
+        if vim.trim(same_line) == "" then return nil end
+        return { finish = index, text = same_line, from = index }
+    end
+    local parts = {}
+    if rest ~= "" then parts[#parts + 1] = rest end
+    for probe = index + 1, #source do
+        local content = source[probe]:match("^(.-)" .. escaped_closer .. "[ \t]*$")
+        if content then
+            if content ~= "" then parts[#parts + 1] = content end
+            if #parts == 0 then return nil end
+            return { finish = probe, text = table.concat(parts, "\n"), from = index }
+        end
+        parts[#parts + 1] = source[probe]
+    end
+    return nil
+end
+
+-- 单独成行的显示数学环境：equation、align、cases 与矩阵族
+local DISPLAY_ENVIRONMENTS = {
+    equation = true, ["equation*"] = true, displaymath = true,
+    align = true, ["align*"] = true, alignat = true, ["alignat*"] = true,
+    aligned = true, alignedat = true, gather = true, ["gather*"] = true, gathered = true,
+    multline = true, ["multline*"] = true, eqnarray = true, ["eqnarray*"] = true, split = true,
+    cases = true, ["cases*"] = true,
+    array = true, matrix = true, smallmatrix = true,
+    pmatrix = true, bmatrix = true, Bmatrix = true, vmatrix = true, Vmatrix = true,
+}
+
+local function find_environment_block(source, index)
+    local environment, rest = source[index]:match("^%s*\\begin{([A-Za-z]+%*?)}(.*)$")
+    if not environment or not DISPLAY_ENVIRONMENTS[environment] then return nil end
+    -- 环境名之后只允许列格式，例如 \begin{array}{cc}
+    if rest:match("^%s*$") == nil and rest:match("^%s*{[^}]*}%s*$") == nil then return nil end
+    local closer = "\\end{" .. environment .. "}"
+    for probe = index + 1, #source do
+        if vim.trim(source[probe]) == closer then
+            local lines = {}
+            for at = index, probe do lines[#lines + 1] = source[at] end
+            return { finish = probe, text = table.concat(lines, "\n"), from = index }
+        end
+    end
+    return nil
+end
+
+--- 代码块的语言标记：围栏后的第一个词。
+local function fence_language(line)
+    return (line:match("^%s*[`~]+%s*(%S*)") or ""):gsub("^%{", ""):gsub("[{},]?$", "")
+end
+
+local MATH_LANGUAGES = { latex = true, tex = true, math = true, ltx = true }
+
+-- rails 与 rounded 的字形，和 messageView 的边框同一套语义：横线样式不画侧边
+local EDGES = {
+    rails = { top = "─", top_right = "─", bottom = "─", bottom_right = "─", side = "" },
+    rounded = { top = "╭", top_right = "╮", bottom = "╰", bottom_right = "╯", side = "│" },
+}
+
+--- 代码块画成带语言标记的框：样式取自配置，字形来自 EDGES，不写死圆角。
+--- 盒式框放不下时退回横线样式；流式未闭合时不画收尾线。
+---@param language string
+---@param body string[]
+---@param limit integer
+---@param unclosed boolean
+---@param style? string "rails" 或 "rounded"
+---@return table[] entries { text, groups, label_marks }
+local function render_code_block(language, body, limit, unclosed, style)
+    local requested = EDGES[style] or EDGES.rails
+    local label = language or ""
+    local content = 0
+    for _, line in ipairs(body) do content = math.max(content, M.width(line)) end
+    content = math.max(content, M.width(label) + 1)
+    -- 盒式框放不下时整套字形退回横线样式，不混用圆角与无边线
+    local boxed = requested.side ~= "" and content + 4 <= limit
+    local edge = boxed and requested or EDGES.rails
+    local width = boxed and content + 4 or math.min(limit, math.max(content + 2, M.width(label) + 5))
+    local head = edge.top .. "─ " .. label .. " "
+    local header = head .. string.rep("─", math.max(0, width - M.width(head) - 1)) .. edge.top_right
+    local entries = {
+        {
+            text = M.clip(header, limit),
+            groups = { "PiBorder" },
+            label_marks = { { col = #(edge.top .. "─ "), end_col = #(edge.top .. "─ ") + #label, group = "PiCode" } },
+        },
+    }
+    for _, line in ipairs(body) do
+        local row = "  " .. line
+        if boxed then
+            row = edge.side .. " " .. line .. string.rep(" ", math.max(0, width - 4 - M.width(line))) .. " " .. edge.side
+        end
+        entries[#entries + 1] = { text = row, groups = { "PiCode" } }
+    end
+    if not unclosed then
+        local footer = edge.bottom .. string.rep("─", math.max(0, width - 2)) .. edge.bottom_right
+        entries[#entries + 1] = { text = M.clip(footer, limit), groups = { "PiBorder" } }
+    end
+    return entries
+end
+
+-- 表格先渲染单元格再分配列宽，超宽单元格折行；只加分隔，不写补齐空格
+
+--- 把行内结果按渲染行拆开，样式片段折算成每行内的字节列。
+---@param plain string
+---@param inline_marks table[]
+---@return table[] rows { text, start, marks }
+local function split_inline_lines(plain, inline_marks)
+    local rows = {}
+    for part in ((plain or "") .. "\n"):gmatch("(.-)\n") do
+        rows[#rows + 1] = { text = part, start = 0, marks = {} }
+    end
+    local offset = 0
+    for _, row in ipairs(rows) do
+        row.start = offset
+        offset = offset + #row.text + 1
+    end
+    for _, mark in ipairs(inline_marks or {}) do
+        local mark_from, mark_to = mark.col or 0, mark.end_col or 0
+        for _, row in ipairs(rows) do
+            local from = math.max(mark_from, row.start)
+            local to = math.min(mark_to, row.start + #row.text)
+            if to > from then
+                row.marks[#row.marks + 1] = { col = from - row.start, end_col = to - row.start, group = mark.group }
+            end
+        end
+    end
+    return rows
+end
+
+--- 单元格按列宽折行，片段带自己的字节起点，样式跟着落到折出来的行上。
+---@param rows table[] split_inline_lines 的结果
+---@param limit integer
+---@return table[] entries { text, marks }
+local function wrap_cell(rows, limit)
+    local entries = {}
+    for _, row in ipairs(rows) do
+        local offset = 0
+        for _, segment in ipairs(M.wrap(row.text, limit)) do
+            local entry = { text = segment, marks = {} }
+            for _, mark in ipairs(row.marks) do
+                local from = math.max(mark.col, offset)
+                local to = math.min(mark.end_col, offset + #segment)
+                if to > from then
+                    entry.marks[#entry.marks + 1] = { col = from - offset, end_col = to - offset, group = mark.group }
+                end
+            end
+            entries[#entries + 1] = entry
+            offset = offset + #segment
+        end
+    end
+    return entries
+end
+
+--- 一个已折行单元格里最宽那一行的可见宽度。
+---@param entries table[]
+---@return integer
+local function widest_line(entries)
+    local widest = 0
+    for _, entry in ipairs(entries) do widest = math.max(widest, M.width(entry.text)) end
+    return widest
+end
+
+--- 渲染每格并按渲染后的可见宽度量列，源码宽度不参与。
+---@param rows string[][]
+---@param columns integer
+---@param options? table
+---@return table[][] laid_out 每行每格的折行结果
+---@return integer[] widths
+local function layout_cells(rows, columns, options)
+    local cells, widths = {}, {}
+    for index = 1, columns do widths[index] = 3 end
+    for row_index, row in ipairs(rows) do
+        cells[row_index] = {}
+        for index = 1, columns do
+            local plain, inline_marks = M.inline(row[index] or "", 0, options)
+            local laid_out = split_inline_lines(plain, inline_marks)
+            cells[row_index][index] = laid_out
+            widths[index] = math.max(widths[index], widest_line(laid_out))
+        end
+    end
+    return cells, widths
+end
+
+--- 总宽超限时从最宽的列开始收，每列至少 3 列。
+---@param widths integer[]
+---@param width integer
+local function shrink_widths(widths, width)
+    local total = (#widths - 1) * 3
+    for index = 1, #widths do total = total + widths[index] end
     while total > width do
         local widest, at = 0, 1
-        for index = 1, columns do
+        for index = 1, #widths do
             if widths[index] > widest then widest, at = widths[index], index end
         end
         if widest <= 3 then break end
         widths[at] = widest - 1
         total = total - 1
     end
+end
+
+--- 按显示宽度补空格：中文按两列算，已够宽时原样返回。
+---@param text string
+---@param width integer
+---@return string
+local function pad_cell(text, width)
+    local missing = width - M.width(text)
+    if missing <= 0 then return text end
+    return text .. string.rep(" ", missing)
+end
+
+--- 拼一行表格：非末列按分配宽度补齐，末列不补，行尾空白裁掉。
+---@param folded table[][] 每格的折行结果
+---@param widths integer[]
+---@param offset integer 本行取每格的第几条
+---@return string line
+---@return integer[] lead
+local function build_row_line(folded, widths, offset)
+    local parts, lead, at = {}, {}, 0
+    for index = 1, #widths do
+        local entry = folded[index][offset]
+        local text = entry and entry.text or ""
+        if index < #widths then text = pad_cell(text, widths[index]) end
+        parts[index] = text
+        lead[index] = at
+        at = at + #text + #" │ "
+    end
+    -- 末列为空续行时连接符会留下行尾空格，裁掉才算干净的表格行
+    local line = table.concat(parts, " │ ")
+    if parts[#parts]:match("^ *$") then line = (line:gsub(" +$", "")) end
+    return line, lead
+end
+
+--- 把各格的样式片段挪到整行的绝对字节列。
+---@param folded table[][] 每格的折行结果
+---@param lead integer[]
+---@param offset integer
+---@return table[] marks
+local function row_marks_of(folded, lead, offset)
+    local found = {}
+    for index = 1, #lead do
+        local entry = folded[index][offset]
+        for _, mark in ipairs(entry and entry.marks or {}) do
+            found[#found + 1] = {
+                col = lead[index] + mark.col, end_col = lead[index] + mark.end_col, group = mark.group,
+            }
+        end
+    end
+    return found
+end
+
+--- 追加一行表格：单元格按列宽折行，行高取最高的一格。
+---@param laid_out table[] 本行各格的渲染结果
+---@param widths integer[]
+---@param lines string[]
+---@param marks table[]
+local function append_table_row(laid_out, widths, lines, marks)
+    local folded, height = {}, 1
+    for index = 1, #widths do
+        folded[index] = wrap_cell(laid_out[index] or {}, widths[index])
+        height = math.max(height, #folded[index])
+    end
+    for offset = 1, height do
+        local line, lead = build_row_line(folded, widths, offset)
+        lines[#lines + 1] = line
+        marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, group = "PiMarkdownTable" }
+        for _, mark in ipairs(row_marks_of(folded, lead, offset)) do
+            mark.row = #lines - 1
+            mark.end_col = math.min(mark.end_col, #line)
+            if mark.end_col > mark.col then marks[#marks + 1] = mark end
+        end
+    end
+end
+
+--- 表头下的分隔线：每列长度与渲染后的列宽一致。
+---@param widths integer[]
+---@param lines string[]
+---@param marks table[]
+local function append_table_rule(widths, lines, marks)
+    local rule = {}
+    for index = 1, #widths do rule[index] = string.rep("─", widths[index]) end
+    lines[#lines + 1] = table.concat(rule, "─┼─")
+    marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #lines[#lines], group = "PiMarkdownTableBorder" }
+end
+
+--- 渲染表格：单元格走行内解析，列宽按渲染后的可见宽度分配。
+---@param rows string[][]
+---@param width integer
+---@param options? table 渲染选项，renderLatex 为 false 时单元格保留公式原文
+---@return string[] lines
+---@return table[] marks
+local function render_table(rows, width, options)
+    local columns = 0
+    for _, row in ipairs(rows) do columns = math.max(columns, #row) end
+    if columns == 0 then return {}, {} end
+    local cells, widths = layout_cells(rows, columns, options)
+    shrink_widths(widths, width)
     local lines, marks = {}, {}
-    for row_index, row in ipairs(rows) do
-        local cells = {}
-        for index = 1, columns do
-            cells[index] = M.wrap(row[index] or "", widths[index])
-        end
-        local height = 1
-        for index = 1, columns do height = math.max(height, #cells[index]) end
-        for offset = 1, height do
-            local parts = {}
-            for index = 1, columns do
-                parts[index] = cells[index][offset] or ""
-            end
-            lines[#lines + 1] = table.concat(parts, " │ ")
-            marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #lines[#lines], group = "PiMarkdownTable" }
-        end
-        if row_index == 1 then
-            local rule = {}
-            for index = 1, columns do rule[index] = string.rep("─", widths[index]) end
-            lines[#lines + 1] = table.concat(rule, "─┼─")
-            marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #lines[#lines], group = "PiMarkdownTableBorder" }
-        end
+    for row_index = 1, #rows do
+        append_table_row(cells[row_index], widths, lines, marks)
+        if row_index == 1 then append_table_rule(widths, lines, marks) end
     end
     return lines, marks
 end
 
 --- 渲染 Markdown。
 ---@param text string
----@param width integer 可用列数
+---@param width? integer 可用列数
 ---@return table { lines = string[], marks = table[], open = boolean }
 function M.render(text, width)
     local limit = math.max(10, width or 80)
+    local options = config.get()
     local lines, marks = {}, {}
     local source = vim.split(text or "", "\n", { plain = true })
     local index, open = 1, false
-    local function emit(line, groups, row_marks)
-        lines[#lines + 1] = line
+    local function inline(text)
+        return M.inline(text, 0, options)
+    end
+    -- 写入一行：整行样式覆盖整行，行内片段裁到本行字节范围内
+    local function emit_line(text, groups, row_marks)
+        lines[#lines + 1] = text
         if groups then
             for _, group in ipairs(groups) do
-                marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, group = group }
+                marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #text, group = group }
             end
         end
+        local size = #text
         for _, mark in ipairs(row_marks or {}) do
-            mark.row = #lines - 1
-            marks[#marks + 1] = mark
+            local from = math.max(0, math.min(mark.col or 0, size))
+            local to = math.max(from, math.min(mark.end_col or from, size))
+            if to > from then
+                marks[#marks + 1] = { row = #lines - 1, col = from, end_col = to, group = mark.group }
+            end
         end
     end
+
+    -- 写入一段行内文本：矩阵与堆叠上下标会打出多行，按真实行拆开并重新折算样式片段。
+    -- prefix 只加在首行，续行用 continuation 对齐；后续行号由 emit_line 递增。
+    local function emit_inline(prefix, continuation, plain, groups, inline_marks)
+        local start = 0
+        for index, part in ipairs(vim.split(plain, "\n", { plain = true })) do
+            local lead = index == 1 and (prefix or "") or (continuation or "")
+            local stop = start + #part
+            local row_marks = {}
+            for _, mark in ipairs(inline_marks or {}) do
+                row_marks[#row_marks + 1] = {
+                    col = #lead + math.max(mark.col, start) - start,
+                    end_col = #lead + math.min(mark.end_col, stop) - start,
+                    group = mark.group,
+                }
+            end
+            emit_line(lead .. part, groups, row_marks)
+            start = stop + 1
+        end
+    end
+
+    -- 排版结果能否整行放进当前宽度；二维排版不能逐行折行
+    local function fits(lines)
+        for _, line in ipairs(lines) do
+            if M.width(line) > limit then return false end
+        end
+        return true
+    end
+
+    -- 独立公式：渲染成多行排版；关闭、过窄或语法不支持时按原始行逐字保留
+    local function emit_math_block(block)
+        local rendered = nil
+        if options.renderLatex ~= false then rendered = render_math(block.text, true) end
+        local layout = rendered and vim.split(rendered, "\n", { plain = true }) or nil
+        if layout and fits(layout) then
+            for _, line in ipairs(layout) do emit_line(line, { "PiMath" }) end
+        else
+            for at = block.from, block.finish do emit_line(source[at] or "", nil) end
+        end
+        return block.finish
+    end
+
+    -- 数学围栏：闭合后才排版；未闭合保留围栏内原文，排不了仍按代码块显示
+    local function emit_math_fence(body, unclosed)
+        local layout = nil
+        if not unclosed and options.renderLatex ~= false then
+            local rendered = render_math(body, true)
+            layout = rendered and vim.split(rendered, "\n", { plain = true }) or nil
+        end
+        if layout and fits(layout) then
+            for _, line in ipairs(layout) do emit_line(line, { "PiMath" }) end
+            return
+        end
+        if unclosed then
+            for _, line in ipairs(vim.split(body, "\n", { plain = true })) do emit_line(line, nil) end
+            return
+        end
+        for _, entry in ipairs(render_code_block("math", vim.split(body, "\n", { plain = true }), limit, false,
+            options.style)) do
+            emit_line(entry.text, entry.groups, entry.label_marks)
+        end
+    end
+
     while index <= #source do
         local line = source[index]
-        if line:match("^%s*```") or line:match("^%s*~~~") then
+        local math_block
+        if line:match("^%s*%$%$") then
+            math_block = find_display_block(source, index, "$$", "$$")
+        elseif line:match("^%s*\\%[") then
+            math_block = find_display_block(source, index, "\\[", "\\]")
+        elseif line:find("\\begin{", 1, true) then
+            math_block = find_environment_block(source, index)
+        end
+        if math_block and contains_table_start(source, math_block.from, math_block.finish) then
+            math_block = nil
+        end
+        if math_block then
+            index = emit_math_block(math_block) + 1
+        elseif line:match("^%s*```") or line:match("^%s*~~~") then
             local marker = line:match("^%s*([`~]+)")
+            local language = fence_language(line)
+            local body = {}
             index = index + 1
             local closed = false
             while index <= #source do
@@ -244,22 +804,35 @@ function M.render(text, width)
                     index = index + 1
                     break
                 end
-                local plain = current
-                emit("  " .. plain, { "PiMarkdownCodeBlock" })
+                body[#body + 1] = current
                 index = index + 1
             end
-            if not closed then open = true end
+            if not closed then
+                open = true
+                -- 流式：结尾只有部分围栏字符时先不显示，避免代码块抖动
+                local last = body[#body]
+                if last and #last < #marker and last:match("^" .. vim.pesc(marker:sub(1, 1)) .. "+$") then
+                    body[#body] = nil
+                end
+            end
+            if MATH_LANGUAGES[language] and #body > 0 then
+                emit_math_fence(table.concat(body, "\n"), not closed)
+            else
+                for _, entry in ipairs(render_code_block(language, body, limit, not closed, options.style)) do
+                    emit_line(entry.text, entry.groups, entry.label_marks)
+                end
+            end
         elseif line:match("^%s*#+%s") then
             local level = math.min(6, #(line:match("^%s*(#+)")))
-            local plain, inline_marks = M.inline(vim.trim((line:gsub("^%s*#+%s*", ""))))
-            emit(plain, { "PiMarkdownHeading" .. level }, shift_marks(inline_marks, 0, plain))
+            local plain, inline_marks = inline(vim.trim((line:gsub("^%s*#+%s*", ""))))
+            emit_inline("", "", plain, { "PiMarkdownHeading" .. level }, inline_marks)
             index = index + 1
         elseif line:match("^%s*>") then
-            local plain, inline_marks = M.inline((line:gsub("^%s*>%s?", "")))
-            emit("│ " .. plain, { "PiMarkdownQuote" }, shift_marks(inline_marks, #"│ ", "│ " .. plain))
+            local plain, inline_marks = inline((line:gsub("^%s*>%s?", "")))
+            emit_inline("│ ", "│ ", plain, { "PiMarkdownQuote" }, inline_marks)
             index = index + 1
         elseif line:match("^%s*[-%*_][%s%-%*_]*$") and line:match("%-%-%-") then
-            emit(string.rep("─", math.min(limit, 40)), { "PiMarkdownHr" })
+            emit_line(string.rep("─", math.min(limit, 40)), { "PiMarkdownHr" })
             index = index + 1
         elseif line:find("|") and is_separator(source[index + 1] or "") then
             local rows = { split_row(line) }
@@ -268,7 +841,7 @@ function M.render(text, width)
                 rows[#rows + 1] = split_row(source[index])
                 index = index + 1
             end
-            local table_lines, table_marks = render_table(rows, limit)
+            local table_lines, table_marks = render_table(rows, limit, options)
             local first_row = #lines
             for _, value in ipairs(table_lines) do lines[#lines + 1] = value end
             for _, mark in ipairs(table_marks) do
@@ -286,15 +859,15 @@ function M.render(text, width)
                 local number, at = line:match("^%s*(%d+[%.%)])%s+()")
                 bullet, rest = (number or "• ") .. " ", line:sub(at)
             end
-            local plain, inline_marks = M.inline(vim.trim(rest))
-            emit(bullet .. plain, nil, shift_marks(inline_marks, #bullet, bullet .. plain))
+            local plain, inline_marks = inline(vim.trim(rest))
+            emit_inline(bullet, string.rep(" ", M.width(bullet)), plain, nil, inline_marks)
             index = index + 1
         elseif vim.trim(line) == "" then
-            emit("", nil)
+            emit_line("", nil)
             index = index + 1
         else
-            local plain, inline_marks = M.inline(line)
-            emit(plain, nil, shift_marks(inline_marks, 0, plain))
+            local plain, inline_marks = inline(line)
+            emit_inline("", "", plain, nil, inline_marks)
             index = index + 1
         end
     end

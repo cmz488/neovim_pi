@@ -76,6 +76,25 @@ local function last_request(job, kind)
     return list[#list]
 end
 
+--- 扩展弹窗的答复：每个请求最多一次，答完即取消。
+local function dialog_replies(job)
+    local list = {}
+    for _, line in ipairs(S.writes[job] or {}) do
+        local ok, record = pcall(vim.json.decode, line)
+        if ok and type(record) == "table" and record.type == "extension_ui_response" then
+            list[#list + 1] = record
+        end
+    end
+    return list
+end
+
+local function dialog_request(job, id, title)
+    stub.stdout(S, job, stub.record({
+        type = "extension_ui_request", id = id, method = "confirm", title = title, message = "会被丢弃。",
+    }))
+    vim.wait(80)
+end
+
 local function answer(job, kind, data)
     local request = last_request(job, kind)
     assert(request, "没有 " .. kind .. " 请求")
@@ -602,6 +621,37 @@ local function check_stale_abort()
     check(view_text():find("已中断当前任务", 1, true) ~= nil, "当前会话的中断仍有提示")
 end
 
+--- 切换会话重读时，同一进程里没答复的弹窗随旧会话撤销，旧请求不再答复。
+local function check_reload_dialog()
+    local job = reset()
+    dialog_request(job, "req-reload", "重读前的问题")
+    check(window_of("pidialog") ~= nil, "切换前扩展弹窗可见")
+    local replies = #dialog_replies(job)
+
+    submit_text("/new\n保留草稿", { 2, 2 })
+    answer(job, "new_session", { cancelled = false })
+    vim.wait(100)
+    check(window_of("pidialog") == nil, "切换会话后旧弹窗撤销")
+    check(#dialog_replies(job) == replies, "切换会话后不再答复旧弹窗请求")
+    check(draft() == "保留草稿", "撤销弹窗不影响切换后的草稿")
+    settle_reload(job)
+end
+
+--- 结束进程前撤销未答复的弹窗，不再向旧进程写出答复。
+local function check_stop_dialog()
+    local job, session = reset()
+    dialog_request(job, "req-quit", "退出前的问题")
+    check(window_of("pidialog") ~= nil, "退出前扩展弹窗可见")
+    local replies = #dialog_replies(job)
+
+    vim.cmd("PiQuit")
+    vim.wait(80)
+    check(window_of("pidialog") == nil, "PiQuit 撤销未答复的弹窗")
+    check(require("neovimPi.dialog").pending(session) == nil, "PiQuit 清空待处理弹窗")
+    check(#dialog_replies(job) == replies, "PiQuit 后不再答复旧弹窗请求")
+    check(S.stopped[job] == true, "PiQuit 停掉进程")
+end
+
 -- 没有映射的内置操作仍然只提示限制
 local function check_unsupported_builtin()
     local job, session = reset()
@@ -619,7 +669,7 @@ local function check_no_prompt()
     answer(job, "get_tree", TREE)
     menu.choose(nil)
     check(#commands_of(job, "prompt") == 0, "会话命令不作为提示发送")
-    check(view_text():find("> /tree", 1, true) == nil, "输出区没有把命令当消息回显")
+    check(("\n" .. view_text() .. "\n"):find("\n" .. "/tree" .. "\n", 1, true) == nil, "输出区没有把命令当消息回显")
 end
 
 --- 菜单期间改写正文或命令行：成功只删掉那条没被改过的命令行。
@@ -719,6 +769,8 @@ local function run()
     check_cross_switch()
     check_identity_reset()
     check_stale_abort()
+    check_reload_dialog()
+    check_stop_dialog()
     check_unsupported_builtin()
     check_no_prompt()
     check_draft_rewrite()

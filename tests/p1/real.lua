@@ -52,7 +52,7 @@ local function run()
     assert(#captured == 1, "提示被发送了多次：" .. vim.inspect(captured))
     assert(vim.json.decode(captured[1]) == DRAFT, "提示内容被改动：" .. captured[1])
     wait_for("发送成功后清空草稿", function() return draft().text == "" end)
-    wait_for("输出区显示用户提示", function() return output().text:find("> 你好，pi", 1, true) ~= nil end)
+    wait_for("输出区显示用户提示", function() return ("\n" .. output().text .. "\n"):find("\n" .. DRAFT .. "\n", 1, true) ~= nil end)
     assert(not output().text:find("命令 prompt 失败", 1, true), "真实 pi 拒绝了提示：\n" .. output().text)
     print("PASS 离线真实 pi 完成一次提示收发")
 end

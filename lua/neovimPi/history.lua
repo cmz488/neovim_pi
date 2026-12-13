@@ -75,7 +75,10 @@ local function from_message(message)
     end
     if role == "assistant" then
         local blocks = blocks_of(message.content)
-        return { kind = "assistant", text = transcript.summary(blocks), blocks = blocks, role = role, at = base.at }
+        -- 标题用 pi 实际记录的模型名，缺失时由 messageView 退回「助手」
+        local model = type(message.model) == "string" and message.model or nil
+        return { kind = "assistant", text = transcript.summary(blocks), blocks = blocks,
+            role = role, at = base.at, model = model }
     end
     if role == "toolResult" then
         local text = text_of(message.content)

@@ -27,14 +27,14 @@ local function timeout_ms()
     return ACK_TIMEOUT_MS
 end
 
---- 丢弃当前待确认请求：停自己的计时器、注销回调并放开发送锁。
+--- 丢弃当前待确认请求：停掉确认计时器并放开下一次发送。
+--- 计时器在发布 session.pending 之前登记，这里必定存在；已发出的 RPC 请求不在这里注销，迟到回包由自己的回调按身份忽略。
 local function clear_pending(session)
     local request = session.pending
     if not request then return end
     session.pending = nil
     local timer = request.timer
     request.timer = nil
-    if not timer then return end
     pcall(timer.stop, timer)
     pcall(timer.close, timer)
 end
@@ -143,7 +143,7 @@ EVENTS.message_end = function(session, record)
                 process.add_thinking(turn, block.thinking)
             elseif type(block) == "table" and block.type == "toolCall" then
                 -- 只登记调用，是否执行完毕看 tool_execution_end
-                process.announce_call(turn, block.id, block.name)
+                process.start_call(turn, block.id, block.name)
             end
         end
         turn.thinking_draft = nil
@@ -268,6 +268,31 @@ local function clear_history_timer(session)
     pcall(timer.close, timer)
 end
 
+--- 停掉历史读取与待确认请求的计时器：收尾、切换与重启都先放开这两个等待。
+local function discard_waiting(session)
+    clear_history_timer(session)
+    clear_pending(session)
+end
+
+--- 丢弃历史读取、事件队列与去重状态：迟到的历史回包不再写进当前会话。
+local function drop_stream(session)
+    session.history_request = nil
+    session.loading = nil
+    session.queue = nil
+    session.seen = nil
+    session.skipping = nil
+end
+
+--- 会话级界面状态：扩展弹窗、状态与组件、模型菜单、会话菜单都随连接失效。
+---@param session table
+---@param process table|nil 只撤销这个进程的弹窗；省略时全部撤销
+local function reset_surfaces(session, process)
+    dialog.reset(session, process)
+    ui.reset(session)
+    require("neovimPi.picker").reset(session)
+    require("neovimPi.sessions").reset(session)
+end
+
 --- 消息身份：角色加时间戳，用来识别排队事件与历史里的同一条消息。
 local function message_key(message)
     if type(message) ~= "table" or message.role == nil or message.timestamp == nil then return end
@@ -341,7 +366,6 @@ local function history_done(session, process, response)
     if session.process ~= process or session.history_request == nil then return end
     session.history_request = nil
     clear_history_timer(session)
-    session.loading = nil
     local data = type(response.data) == "table" and response.data or {}
     if response.success and type(data.entries) == "table" then
         session.history_loaded = true
@@ -371,11 +395,7 @@ local function close_turn(session)
     if turn and not turn.closed then
         turn.closed = true
         turn.open = false
-        if turn.failed then
-            turn.state = "done"
-        elseif turn.state == "running" then
-            turn.state = "done"
-        end
+        if turn.failed or turn.state == "running" then turn.state = "done" end
         transcript.refresh_process(session)
     end
     session.turn = nil
@@ -387,18 +407,10 @@ local function exited(session, process, code)
     session.process = nil
     close_turn(session)
     session.streaming = nil
-    session.loading = nil
-    session.queue = nil
-    session.history_request = nil
-    session.seen = nil
-    session.skipping = nil
+    drop_stream(session)
     sync_identity(session)
-    clear_history_timer(session)
-    clear_pending(session)
-    dialog.reset(session, process)
-    ui.reset(session)
-    require("neovimPi.picker").reset(session)
-    require("neovimPi.sessions").reset(session)
+    discard_waiting(session)
+    reset_surfaces(session, process)
     rpc.close(process.rpc)
     status_model.set_state(session.status, code == 0 and "idle" or "exited", code)
     if session.on_status then session.on_status(session) end
@@ -408,7 +420,6 @@ local function exited(session, process, code)
 end
 
 local function write(process, line)
-    if not process.job then return false end
     local ok, count = pcall(vim.fn.chansend, process.job, line)
     return ok and type(count) == "number" and count > 0
 end
@@ -438,8 +449,7 @@ function M.start(session)
     session.stats_token = 0
     session.thinking_seq = 0
     session.run_touched = false
-    clear_history_timer(session)
-    clear_pending(session)
+    discard_waiting(session)
     local handlers = {
         send = function(line) return write(process, line) end,
         on_event = function(record) route_event(session, process, record) end,
@@ -506,6 +516,8 @@ function M.send(session, text)
         process = process, entry = transcript.add_user(session, text),
         state_seq = session.state_seq or 0,
     }
+    -- 计时器先登记再发布 pending：chansend 可能同步带回包，收尾时必须已有计时器
+    request.timer = M.defer(function() ack_timed_out(session, request) end, timeout_ms())
     session.pending = request
     request.id = rpc.command(process.rpc, { type = "prompt", message = text }, function(response)
         -- 只有仍在等待的这一次请求能清草稿、放开锁；超时后的迟到响应一律忽略
@@ -522,10 +534,6 @@ function M.send(session, text)
             api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
         end
     end)
-    -- 请求仍在等待时才启动确认计时器
-    if session.pending == request then
-        request.timer = M.defer(function() ack_timed_out(session, request) end, timeout_ms())
-    end
 end
 
 --- 中断当前任务；pi 未确认时只记一行错误。
@@ -553,23 +561,16 @@ function M.reload(session)
     -- 旧会话在途的请求全部作废，迟到回包不能落到新会话上
     session.epoch = (session.epoch or 0) + 1
     sync_identity(session)
-    clear_history_timer(session)
-    clear_pending(session)
+    discard_waiting(session)
     rpc.cancel(process.rpc, session.history_request)
-    session.history_request = nil
-    session.loading = nil
-    session.queue = nil
+    drop_stream(session)
+    -- 只有重读会话会重新请求历史与命令，两者都要重新取
     session.history_loaded = nil
-    session.seen = nil
-    session.skipping = nil
     session.commands = nil
     close_turn(session)
     transcript.clear(session)
     -- 切会话时旧弹窗、扩展状态与文本组件都不属于新会话
-    dialog.reset(session, process)
-    ui.reset(session)
-    require("neovimPi.picker").reset(session)
-    require("neovimPi.sessions").reset(session)
+    reset_surfaces(session, process)
     session.status = status_model.new()
     session.thinking_seq = 0
     session.run_touched = false
@@ -590,14 +591,11 @@ function M.stop(session)
     if not process then return end
     session.process = nil
     sync_identity(session)
-    clear_history_timer(session)
-    clear_pending(session)
-    dialog.reset(session, process)
-    ui.reset(session)
-    require("neovimPi.picker").reset(session)
-    require("neovimPi.sessions").reset(session)
+    discard_waiting(session)
+    reset_surfaces(session, process)
     rpc.close(process.rpc)
-    if process.job then pcall(vim.fn.jobstop, process.job) end
+    -- session.process 只在 process.job 登记之后才设置，这里必定有 job
+    pcall(vim.fn.jobstop, process.job)
 end
 
 return M

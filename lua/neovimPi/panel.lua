@@ -1,7 +1,85 @@
 local api = vim.api
+local config = require("neovimPi.config")
 local M = {}
 
-local PROMPT_STATUS = " Pi ▸ 输入  %=%l:%c "
+-- 边线只占一格：rails 画上下横线，rounded 再补四角；两侧在分屏窗口里不可画
+local RULE = "─"
+local EDGE = {
+    rails = { top_left = "", top_right = "", bottom_left = "", bottom_right = "" },
+    rounded = { top_left = "╭", top_right = "╮", bottom_left = "╰", bottom_right = "╯" },
+}
+
+--- 当前风格的边线；非法值按 rails 处理。
+---@return table
+local function edge()
+    return EDGE[config.get().style] or EDGE.rails
+end
+
+--- 状态栏里的文字：百分号是状态栏转义符，正文里的要加倍。
+---@param text string|nil
+---@return string
+local function escape(text)
+    return (tostring(text or ""):gsub("%%", "%%%%"))
+end
+
+--- 顶部边线：横线与标签，右端交给填充字符补成整行；rounded 补右上角。
+---@param label string 纯文本标签
+---@param group string 标签的主题组
+---@return string
+local function top_edge(label, group)
+    local shape = edge()
+    local right = shape.top_right ~= "" and ("%=%#PiBorder#" .. shape.top_right .. "%*") or ""
+    return "%#PiBorder#" .. shape.top_left .. RULE .. "%*%#" .. group .. "#" .. escape(" " .. label .. " ") .. "%*" .. right
+end
+
+--- 底部边线：状态片段已含图标、空格与分隔符，右侧留一格再接圆角。
+---@param pieces { text: string, group: string }[]
+---@return string
+local function bottom_edge(pieces)
+    local shape = edge()
+    local out = { "%#PiBorder#" .. shape.bottom_left .. RULE .. "%*" }
+    for _, piece in ipairs(pieces) do
+        out[#out + 1] = ("%%#%s#%s%%*"):format(piece.group, escape(piece.text))
+    end
+    out[#out + 1] = "%#PiBorder# %*"
+    if shape.bottom_right ~= "" then
+        out[#out + 1] = "%=%#PiBorder#" .. shape.bottom_right .. "%*"
+    end
+    return table.concat(out)
+end
+
+--- 边线占去的列数：左端横线加圆角、右端留一格，圆角样式再加右下角。
+---@return integer
+local function edge_width()
+    local shape = edge()
+    local left = vim.fn.strdisplaywidth(shape.bottom_left .. RULE)
+    local right = shape.bottom_right ~= "" and vim.fn.strdisplaywidth(shape.bottom_right) or 0
+    return left + 1 + right
+end
+
+--- 把窗口的填充字符换成横线，保留该窗口已有的其它项；只影响这个窗口。
+---@param win integer
+local function rail_fillchars(win)
+    local order, items = {}, {}
+    local function absorb(text)
+        for entry in tostring(text or ""):gmatch("[^,]+") do
+            local key, value = entry:match("^([%w]+):(.*)$")
+            if key then
+                if not items[key] then order[#order + 1] = key end
+                items[key] = value
+            end
+        end
+    end
+    absorb(vim.o.fillchars)
+    absorb(vim.wo[win].fillchars)
+    for _, key in ipairs({ "stl", "stlnc", "wbr" }) do
+        if not items[key] then order[#order + 1] = key end
+        items[key] = RULE
+    end
+    local pieces = {}
+    for _, key in ipairs(order) do pieces[#pieces + 1] = key .. ":" .. items[key] end
+    vim.wo[win].fillchars = table.concat(pieces, ",")
+end
 
 local function window(buf)
     if not buf or not api.nvim_buf_is_valid(buf) then return end
@@ -160,7 +238,6 @@ local function build_prompt(session)
     session.prompt_win = win
     api.nvim_win_set_buf(win, buf)
     configure(win)
-    vim.wo[win].statusline = PROMPT_STATUS
     vim.wo[win].winfixheight = true
     api.nvim_set_current_win(win)
     place_cursor(session, win)
@@ -178,7 +255,7 @@ function M.restore(session)
     if not ok then vim.notify("pi: 恢复输入框失败：" .. tostring(err), vim.log.levels.ERROR) end
 end
 
--- 输出区里用原生键折叠过程：回车或 Tab 折叠光标所在那一层
+-- 输出区里用原生键折叠过程：回车、Tab 与鼠标单击折叠光标所在那一层
 local function bind_folds(session, buf)
     local transcript = require("neovimPi.transcript")
     local function toggle()
@@ -187,6 +264,11 @@ local function bind_folds(session, buf)
     end
     vim.keymap.set("n", "<CR>", toggle, { buffer = buf, silent = true, desc = "pi: 展开/收起过程" })
     vim.keymap.set("n", "<Tab>", toggle, { buffer = buf, silent = true, desc = "pi: 展开/收起过程" })
+    -- 单击松开时折叠；拖动选择时模式已是 Visual，原生处理不受影响
+    vim.keymap.set("n", "<LeftRelease>", function()
+        if api.nvim_get_mode().mode ~= "n" then return end
+        toggle()
+    end, { buffer = buf, silent = true, desc = "pi: 点击展开/收起过程" })
 end
 
 local function create_view(session)
@@ -210,7 +292,6 @@ local function show_prompt(session)
     session.prompt_win = win
     api.nvim_win_set_buf(win, session.prompt)
     configure(win)
-    vim.wo[win].statusline = PROMPT_STATUS
     vim.wo[win].winfixheight = true
     watch(session, win)
     place_cursor(session, win)
@@ -256,24 +337,46 @@ local function watch_view(session, win)
     session.view_autocmds = { resize = view_resize, prompt = prompt_resize, closed = closed }
 end
 
---- 把会话状态写进面板底部窗口的原生 statusline；宽度不足时按优先级截断。
+--- 输入框的边线与状态栏：风格、主题或宽度变化后重新调用。
 ---@param session table
-function M.update_status(session)
+---@param win integer
+local function decorate_prompt(session, win)
     local status = require("neovimPi.status")
     local ui = require("neovimPi.ui")
+    local icon = config.icon("user")
+    local label = icon ~= "" and (icon .. " 输入") or "输入"
+    vim.wo[win].winbar = top_edge(label, "PiPrompt")
+    -- 状态文字只占边线之外剩下的列
+    local width = math.max(6, api.nvim_win_get_width(win) - edge_width())
+    vim.wo[win].statusline = bottom_edge(status.segments(session.status, width, ui.status_parts(session)))
+    rail_fillchars(win)
+end
+
+--- 输出区标题：项目名与扩展标题，阅读位置靠右；边线由输入框那条横线承担。
+---@param session table
+---@return string
+local function view_title(session)
+    local ui = require("neovimPi.ui")
+    local pieces = { "%#PiMuted#" .. escape(" pi · " .. vim.fn.fnamemodify(session.root, ":t")) .. "%*" }
+    local title = ui.title_text(session)
+    if title then
+        pieces[#pieces + 1] = "%#PiBorder# ▸ %*"
+        pieces[#pieces + 1] = "%#PiAssistant#" .. escape(title) .. "%*"
+    end
+    pieces[#pieces + 1] = "%="
+    pieces[#pieces + 1] = "%#PiMuted# %l:%c %*"
+    return table.concat(pieces)
+end
+
+--- 把会话状态写进面板底部的边线；宽度不足时按优先级截断。
+---@param session table
+function M.update_status(session)
+    local ui = require("neovimPi.ui")
     ui.refresh(session)
-    local win = window(session.prompt)
-    local text = status.format(session.status, win and api.nvim_win_get_width(win) or nil, ui.status_parts(session))
-    if win then
-        vim.wo[win].statusline = "%=" .. text:gsub("%%", "%%%%")
-    end
+    local prompt = window(session.prompt)
+    if prompt then decorate_prompt(session, prompt) end
     local view = window(session.view)
-    if view then
-        local prefix = " Pi · " .. vim.fn.fnamemodify(session.root, ":t")
-        local title = ui.title_text(session)
-        if title then prefix = prefix .. " ▸ " .. title end
-        vim.wo[view].statusline = prefix:gsub("%%", "%%%%") .. "  %=%l:%c "
-    end
+    if view then vim.wo[view].statusline = view_title(session) end
 end
 
 --- 显示当前项目的面板：上方输出区，下方唯一的提示输入框。
@@ -307,7 +410,6 @@ function M.show(session, on_submit, on_abort)
     watch_view(session, session.view_win)
     configure(0)
     vim.wo.wrap = true
-    vim.wo.statusline = " Pi · " .. (vim.fn.fnamemodify(session.root, ":t"):gsub("%%", "%%%%")) .. "  %=%l:%c "
     show_prompt(session)
     M.update_status(session)
 end

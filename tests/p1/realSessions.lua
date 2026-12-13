@@ -99,7 +99,7 @@ local function run()
         return view_text():find("[会话] 已新建会话", 1, true) ~= nil
     end)
     check(prompt_text() == "保留草稿", "新建后正文保留")
-    check(not view_text():find("> /new", 1, true), "新建命令没有发给模型")
+    check(not ("\n" .. view_text() .. "\n"):find("\n" .. "/new" .. "\n", 1, true), "新建命令没有发给模型")
     check(current_filetype() == "piprompt", "新建后焦点仍在提示输入框")
 
     -- 恢复：--no-session 没有落盘，如实说明限制
@@ -146,7 +146,7 @@ local function run()
     check(current_filetype() == "piprompt", "压缩后焦点仍在提示输入框")
 
     -- 会话命令全程不写 prompt，面板仍然可用
-    check(not view_text():find("> /compact", 1, true), "压缩命令没有发给模型")
+    check(not ("\n" .. view_text() .. "\n"):find("\n" .. "/compact" .. "\n", 1, true), "压缩命令没有发给模型")
     harness.submit(pi, "/thinking\n保留草稿")
     wait_for("后续命令仍可用", function()
         return view_text():find("[思考]", 1, true) ~= nil

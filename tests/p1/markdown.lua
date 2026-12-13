@@ -13,6 +13,24 @@ vim.cmd("runtime plugin/neovimPi.lua")
 
 local function record(value) return stub.record(value) end
 
+local config = require("neovimPi.config")
+
+--- 用真实配置模块；用例只改内存里的取值，不写用户配置。
+local function use_config(opts)
+    if opts then config.setup(opts) else config.reset() end
+end
+
+--- 把焦点还给输入框，后续用例按“输入区取最近回复”的路径继续。
+local function back_to_prompt()
+    for _, buf in ipairs(api.nvim_list_bufs()) do
+        local win = vim.bo[buf].filetype == "piprompt" and vim.fn.bufwinid(buf) or -1
+        if win > 0 then
+            api.nvim_set_current_win(win)
+            return
+        end
+    end
+end
+
 local function view_buf()
     local found
     for _, buf in ipairs(api.nvim_list_bufs()) do
@@ -125,7 +143,7 @@ local function check_stream_fence()
     local partial = output()
     check(partial:find("local x =", 1, true) ~= nil, "未闭合围栏的内容已经显示")
     local found = groups()
-    check(found.PiMarkdownCodeBlock and found.PiMarkdownCodeBlock > 0, "未闭合围栏已按代码块高亮")
+    check(found.PiCode and found.PiCode > 0, "未闭合围栏已按代码块高亮")
 
     local full = "先看代码：\n\n```lua\nlocal x = 1\nprint(x)\n```\n\n完成。"
     stub.stdout(S, job, text_update("\nprint(x)\n```\n\n完成。"))
@@ -196,7 +214,7 @@ local function check_marks_range()
     check(header ~= nil, "表格标题覆盖整行")
     local border = find("PiMarkdownTableBorder", "─────┼─────")
     check(border ~= nil, "表格分隔线覆盖整行")
-    check(find("PiMarkdownTable", "甲 │ 短") ~= nil, "表格数据行覆盖整行")
+    check(find("PiMarkdownTable", "甲   │ 短") ~= nil, "表格数据行覆盖整行（短格补到列宽）")
     local per_row = {}
     for _, item in ipairs(rows) do
         if item.group == "PiMarkdownTable" or item.group == "PiMarkdownTableBorder" then
@@ -500,6 +518,415 @@ local function check_fallback()
     check(on_row == 0, "降级后不残留取巧的高亮")
 end
 
+-- 数学与代码块：行内、独立公式、公式围栏与代码框在同一轮里共存
+local function check_math()
+    use_config({ style = "rails", renderLatex = true })
+    local job = #S.jobs
+    local reply = table.concat({
+        "公式 $E = mc^2$ 与 $\\frac{a}{b}$ 并列。",
+        "",
+        "$$",
+        "\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+        "$$",
+        "",
+        "```latex",
+        "\\sum_{i=1}^{n} i",
+        "```",
+        "",
+        "```lua",
+        "local x = 1",
+        "```",
+    }, "\n")
+    stub.stdout(S, job, start_message())
+    stub.stdout(S, job, text_update(reply))
+    stub.stdout(S, job, end_message(reply))
+    vim.wait(80)
+    local text = output()
+    check(text:find("E = mc²", 1, true) ~= nil, "面板里的行内公式渲染成 Unicode")
+    check(text:find("a/b", 1, true) ~= nil, "面板里的行内分式保持单行")
+    check(text:find("─", 1, true) ~= nil, "面板里的独立分式画横线")
+    check(text:find("∑", 1, true) ~= nil and text:find("i=1", 1, true) ~= nil, "公式围栏渲染出上下限")
+    check(text:find("── lua ", 1, true) ~= nil, "代码块画语言顶线")
+    check(text:find("  local x = 1", 1, true) ~= nil, "代码行缩进显示")
+    check(not text:find("```", 1, true), "围栏标记不进入正文")
+    local found = groups()
+    check(found.PiMath and found.PiMath > 0, "数学使用 PiMath 高亮")
+    check(found.PiCode and found.PiCode > 0, "代码块内容使用 PiCode 高亮")
+    check(found.PiBorder and found.PiBorder > 0, "代码框线使用 PiBorder 高亮")
+    check(found.PiMarkdownCode and found.PiMarkdownCode > 0, "行内代码仍用原 Markdown 组")
+
+    -- 数学高亮的字节范围贴着渲染后的文字
+    local buf = view_buf()
+    local ns = api.nvim_get_namespaces()["neovimPiMarkdown"]
+    local hits = {}
+    for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
+        local details = mark[4]
+        if details and details.hl_group == "PiMath" then
+            local line = api.nvim_buf_get_lines(buf, mark[2], mark[2] + 1, false)[1] or ""
+            hits[#hits + 1] = line:sub(mark[3] + 1, details.end_col)
+        end
+    end
+    local covered = table.concat(hits, "|")
+    check(covered:find("E = mc²", 1, true) ~= nil, "数学高亮覆盖渲染后的行内公式")
+    check(covered:find("a/b", 1, true) ~= nil, "数学高亮覆盖行内分式")
+
+    -- 复制仍是该条回复的原文，公式与围栏都不改写
+    local win = view_win()
+    api.nvim_set_current_win(win)
+    local row
+    for index, line in ipairs(api.nvim_buf_get_lines(view_buf(), 0, -1, false)) do
+        if line:find("local x = 1", 1, true) then row = index end
+    end
+    assert(row, "没有代码行")
+    api.nvim_win_set_cursor(win, { row, 0 })
+    vim.cmd("PiCopy")
+    check(vim.fn.getreg(vim.v.register) == reply, "复制保留公式与围栏原文")
+    back_to_prompt()
+end
+
+-- 流式：公式未闭合时保留原文，闭合后排版
+local function check_math_stream()
+    use_config({ style = "rails", renderLatex = true })
+    local job = #S.jobs
+    stub.stdout(S, job, start_message())
+    stub.stdout(S, job, text_update("推导：\n\n$$\n\\frac{a}{b}"))
+    vim.wait(60)
+    check(output():find("\\frac{a}{b}", 1, true) ~= nil, "独立公式未闭合时保留原文")
+    stub.stdout(S, job, text_update("\n$$\n\n完成。"))
+    stub.stdout(S, job, end_message("推导：\n\n$$\n\\frac{a}{b}\n$$\n\n完成。"))
+    vim.wait(80)
+    local final = output()
+    check(final:find("─", 1, true) ~= nil, "独立公式闭合后排版")
+    check(final:find("完成。", 1, true) ~= nil, "公式之后的正文继续渲染")
+
+    -- 未闭合的公式围栏同样不提前排版：先显示原文，闭合后才画分式
+    local fence = #S.jobs
+    stub.stdout(S, fence, start_message())
+    stub.stdout(S, fence, text_update("```latex\n\\frac{c}{d}"))
+    vim.wait(60)
+    local raw_row
+    for index, line in ipairs(api.nvim_buf_get_lines(view_buf(), 0, -1, false)) do
+        if line:find("\\frac{c}{d}", 1, true) then raw_row = index - 1 end
+    end
+    check(raw_row ~= nil, "未闭合的公式围栏保留原文")
+    local math_on_row = 0
+    for _, mark in ipairs(marks()) do
+        if mark[2] == raw_row and mark[4] and mark[4].hl_group == "PiMath" then math_on_row = math_on_row + 1 end
+    end
+    check(math_on_row == 0, "未闭合的公式围栏不提前排版")
+
+    stub.stdout(S, fence, text_update("\n```"))
+    stub.stdout(S, fence, end_message("```latex\n\\frac{c}{d}\n```"))
+    vim.wait(60)
+    local closed_row
+    for index, line in ipairs(api.nvim_buf_get_lines(view_buf(), 0, -1, false)) do
+        if line == "c" then closed_row = index - 1 end
+    end
+    check(closed_row ~= nil, "围栏闭合后排版成上下分式")
+    local typed = 0
+    for _, mark in ipairs(marks()) do
+        if mark[2] == closed_row and mark[4] and mark[4].hl_group == "PiMath" then typed = typed + 1 end
+    end
+    check(typed > 0, "闭合后的公式带 PiMath 高亮")
+end
+
+-- 关闭公式渲染：保留原文，不产出数学高亮
+local function check_math_disabled()
+    use_config({ style = "rails", renderLatex = false })
+    local job = #S.jobs
+    local reply = "公式 $E = mc^2$ 保持原文\n\n$$\n  \\frac{a}{b}\n$$"
+    stub.stdout(S, job, start_message())
+    stub.stdout(S, job, text_update(reply))
+    stub.stdout(S, job, end_message(reply))
+    vim.wait(60)
+    check(output():find("$E = mc^2$", 1, true) ~= nil, "关闭公式渲染后保留原文")
+    -- 只看这一条回复所在的行：前面几轮的数学高亮仍在缓冲区里
+    local row
+    for index, line in ipairs(api.nvim_buf_get_lines(view_buf(), 0, -1, false)) do
+        if line:find("保持原文", 1, true) then row = index - 1 end
+    end
+    local on_row = 0
+    for _, mark in ipairs(marks()) do
+        if mark[2] == row and mark[4] and mark[4].hl_group == "PiMath" then on_row = on_row + 1 end
+    end
+    check(on_row == 0, "关闭后不产出数学高亮")
+    local rows = api.nvim_buf_get_lines(view_buf(), 0, -1, false)
+    local seen = {}
+    for _, line in ipairs(rows) do seen[line] = (seen[line] or 0) + 1 end
+    check(seen["$$"] == 2, "关闭后独立公式保留两行 $$ 定界符")
+    check(seen["  \\frac{a}{b}"] == 1, "关闭后独立公式保留缩进与原文")
+    use_config({ renderLatex = true })
+end
+
+-- 行内多行结果：矩阵拆成真实行，流式不中断，PiCopy 仍取原文
+local function check_inline_multiline()
+    use_config({ style = "rails", renderLatex = true })
+    local job = #S.jobs
+    local matrix = "\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}"
+    local source = "矩阵 $" .. matrix .. "$ 结束"
+    stub.stdout(S, job, start_message())
+    local ok, err = pcall(stub.stdout, S, job, text_update(source))
+    vim.wait(60)
+    check(ok, "行内矩阵的流式增量不报错" .. (ok and "" or ("：" .. tostring(err))))
+    local text = output()
+    check(text:find("矩阵 ⎛ a │ b ⎞", 1, true) ~= nil, "行内矩阵的首行写入正文")
+    check(text:find("⎝ c │ d ⎠ 结束", 1, true) ~= nil, "行内矩阵的续行带回矩阵后的文字")
+
+    stub.stdout(S, job, text_update(" 后续"))
+    vim.wait(60)
+    check(output():find("⎝ c │ d ⎠ 结束 后续", 1, true) ~= nil, "矩阵之后的增量继续渲染")
+
+    stub.stdout(S, job, end_message(source))
+    vim.wait(60)
+    local rows = api.nvim_buf_get_lines(view_buf(), 0, -1, false)
+    local covered = {}
+    for _, mark in ipairs(marks()) do
+        local details = mark[4]
+        if details and details.hl_group == "PiMath" then
+            local line = rows[mark[2] + 1] or ""
+            covered[line:sub(mark[3] + 1, details.end_col)] = true
+        end
+    end
+    check(covered["⎛ a │ b ⎞"] and covered["⎝ c │ d ⎠"], "两行矩阵各有一条范围贴合的 PiMath 高亮")
+
+    local win = view_win()
+    api.nvim_set_current_win(win)
+    local row
+    for index, line in ipairs(rows) do
+        if line:find("⎝ c │ d ⎠ 结束", 1, true) then row = index end
+    end
+    assert(row, "没有矩阵续行")
+    api.nvim_win_set_cursor(win, { row, 0 })
+    vim.cmd("PiCopy")
+    check(vim.fn.getreg(vim.v.register) == source, "PiCopy 复制含行内矩阵的原文")
+    back_to_prompt()
+end
+
+-- 代码框样式：rails 与 rounded 按配置切换，窄窗整套退回横线
+local function check_code_style()
+    use_config({ style = "rails", renderLatex = true })
+    local job = #S.jobs
+    local reply = "```lua\nlocal x = 1\n```"
+    stub.stdout(S, job, start_message())
+    stub.stdout(S, job, text_update(reply))
+    stub.stdout(S, job, end_message(reply))
+    vim.wait(60)
+    local rails = output()
+    check(rails:find("── lua ", 1, true) ~= nil, "rails 代码框用横线顶线")
+    check(not rails:find("╭", 1, true) and not rails:find("│ local", 1, true), "rails 不画圆角与侧边")
+
+    use_config({ style = "rounded" })
+    local second = #S.jobs
+    stub.stdout(S, second, start_message())
+    stub.stdout(S, second, text_update(reply))
+    stub.stdout(S, second, end_message(reply))
+    vim.wait(60)
+    local rows = api.nvim_buf_get_lines(view_buf(), 0, -1, false)
+    local rounded_top
+    for _, line in ipairs(rows) do
+        if line:find("╭─ lua ", 1, true) then rounded_top = line end
+    end
+    check(rounded_top ~= nil, "rounded 代码框用圆角顶线")
+    local sided
+    for _, line in ipairs(rows) do
+        if line:find("│ local x = 1", 1, true) then sided = line end
+    end
+    check(sided ~= nil, "rounded 代码框带侧边线")
+    use_config({ style = "rails" })
+end
+
+-- 公式回退：关闭或过窄时面板里逐字保留 $$ 定界符与空白
+local function check_math_fallback()
+    use_config({ style = "rails", renderLatex = false })
+    local function count(target)
+        local total = 0
+        for _, line in ipairs(api.nvim_buf_get_lines(view_buf(), 0, -1, false)) do
+            if line == target then total = total + 1 end
+        end
+        return total
+    end
+    local before_dollars, before_body = count("$$"), count("  \\frac{a}{b}")
+    local job = #S.jobs
+    local reply = "$$\n  \\frac{a}{b}\n$$"
+    stub.stdout(S, job, start_message())
+    stub.stdout(S, job, text_update(reply))
+    stub.stdout(S, job, end_message(reply))
+    vim.wait(60)
+    check(count("$$") == before_dollars + 2, "关闭后面板里保留两行 $$ 定界符")
+    check(count("  \\frac{a}{b}") == before_body + 1, "关闭后面板里保留缩进与原文")
+
+    use_config({ renderLatex = true })
+end
+
+-- 表格单元格公式：先渲染再排版，字节高亮贴住渲染文字，复制仍是原文
+local function check_table_math()
+    use_config({ style = "rails", renderLatex = true })
+    local job = #S.jobs
+    local matrix = "$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$"
+    local reply = table.concat({
+        "| 名称 | 公式 |",
+        "| --- | --- |",
+        "| 平方 | $x^2$ |",
+        "| 根式 | $\\sqrt{2}$ |",
+        "| 竖线 | a \\| b |",
+        "",
+        "| 块 | 值 |",
+        "| --- | --- |",
+        "| 矩阵 | " .. matrix .. " |",
+    }, "\n")
+    stub.stdout(S, job, start_message())
+    stub.stdout(S, job, text_update(reply))
+    stub.stdout(S, job, end_message(reply))
+    vim.wait(80)
+    local text = output()
+    check(text:find("平方 │ x²", 1, true) ~= nil, "面板里的表格单元格渲染上标")
+    check(text:find("根式 │ √2", 1, true) ~= nil, "面板里的表格单元格渲染根式")
+    check(text:find("$x^2$", 1, true) == nil, "表格单元格不再显示公式原文")
+    check(text:find("竖线 │ a | b", 1, true) ~= nil, "单元格里的转义竖线按字面显示")
+    check(text:find("矩阵 │ ⎛ a │ b ⎞", 1, true) ~= nil, "表格里的矩阵首行")
+    check(text:find(" │ ⎝ c │ d ⎠", 1, true) ~= nil, "表格里的矩阵续行空闲列留空")
+    local found = groups()
+    check(found.PiMarkdownTable and found.PiMarkdownTable > 0, "表格行仍有整行高亮")
+    local hits = {}
+    for _, mark in ipairs(marks()) do
+        local details = mark[4]
+        if details and details.hl_group == "PiMath" then
+            local line = api.nvim_buf_get_lines(view_buf(), mark[2], mark[2] + 1, false)[1] or ""
+            hits[#hits + 1] = line:sub(mark[3] + 1, details.end_col)
+        end
+    end
+    local covered = table.concat(hits, "\n")
+    check(covered:find("x²", 1, true) ~= nil, "单元格里的上标带 PiMath 高亮")
+    check(covered:find("√2", 1, true) ~= nil, "单元格里的根式带 PiMath 高亮")
+    check(covered:find("⎛ a │ b ⎞", 1, true) ~= nil, "表格里的矩阵首行高亮贴合")
+    check(covered:find("⎝ c │ d ⎠", 1, true) ~= nil, "表格里的矩阵续行高亮贴合")
+
+    -- 复制仍是该条回复的原文，表格源码与定界符都不改写
+    local win = view_win()
+    api.nvim_set_current_win(win)
+    local row
+    for index, line in ipairs(api.nvim_buf_get_lines(view_buf(), 0, -1, false)) do
+        if line:find("平方 │ x²", 1, true) then row = index end
+    end
+    assert(row, "没有表格数据行")
+    api.nvim_win_set_cursor(win, { row, 0 })
+    vim.cmd("PiCopy")
+    check(vim.fn.getreg(vim.v.register) == reply, "复制保留表格里的公式原文")
+    back_to_prompt()
+end
+
+-- 流式表格：单元格公式未闭合时保留原文，闭合后排版
+local function check_table_stream()
+    use_config({ style = "rails", renderLatex = true })
+    local job = #S.jobs
+    stub.stdout(S, job, start_message())
+    stub.stdout(S, job, text_update("| 名称 | 公式 |\n| --- | --- |\n| 平方 | $x^2"))
+    vim.wait(60)
+    local partial = output()
+    check(partial:find("名称 │ 公式", 1, true) ~= nil, "流式表格照样按列拼接")
+    check(partial:find("$x^2", 1, true) ~= nil, "未闭合的单元格公式保留原文")
+    stub.stdout(S, job, text_update("$\n| 根式 | $\\sqrt{2}$ |"))
+    stub.stdout(S, job, end_message("| 名称 | 公式 |\n| --- | --- |\n| 平方 | $x^2$ |\n| 根式 | $\\sqrt{2}$ |"))
+    vim.wait(80)
+    local final = output()
+    check(final:find("平方 │ x²", 1, true) ~= nil, "公式闭合后单元格排版")
+    check(final:find("根式 │ √2", 1, true) ~= nil, "后续单元格一并排版")
+    check(final:find("$x^2$", 1, true) == nil, "闭合后不再显示原文")
+end
+
+-- 三列混排：面板里的表格行按列宽补齐、列分隔对齐，复制仍是原文
+local function check_table_padded()
+    use_config({ style = "rails", renderLatex = true })
+    local markdown = require("neovimPi.markdown")
+    local function row_of(fragment)
+        for index, line in ipairs(api.nvim_buf_get_lines(view_buf(), 0, -1, false)) do
+            if line:find(fragment, 1, true) then return index end
+        end
+    end
+    local function sep_column(line)
+        local at = line:find("│", 1, true)
+        if not at then return nil end
+        return markdown.width(line:sub(1, at - 1))
+    end
+    local matrix = "$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$"
+    local reply = table.concat({
+        "| 名称 name | 值 | 备注 |",
+        "| --- | --- | --- |",
+        "| 中文 | ok | 说明 |",
+        "| x | " .. matrix .. " | 尾 |",
+    }, "\n")
+
+    -- 宽窗：四行正文（含矩阵两行）的首个 │ 落在同一显示列
+    local wide_win = view_win()
+    local saved_width = api.nvim_win_get_width(wide_win)
+    api.nvim_win_set_width(wide_win, 100)
+    vim.wait(60)
+    local job = #S.jobs
+    stub.stdout(S, job, start_message())
+    stub.stdout(S, job, text_update(reply))
+    stub.stdout(S, job, end_message(reply))
+    vim.wait(80)
+    local first = row_of("名称 name")
+    assert(first, "没有写入表头")
+    local header = api.nvim_buf_get_lines(view_buf(), first - 1, first, false)[1]
+    local expected = sep_column(header)
+    check(expected == markdown.width("名称 name") + 1, "首列按最宽表头补齐：got " .. tostring(expected))
+    local block = api.nvim_buf_get_lines(view_buf(), first - 1, first + 4, false)
+    check(#block == 5, "表格占五行（含分隔线与矩阵续行）：got " .. #block)
+    local table_lines, matrix_row = {}, nil
+    for offset, line in ipairs(block) do
+        if line:find("│", 1, true) then table_lines[#table_lines + 1] = line end
+        if line:find("⎛ a │ b ⎞", 1, true) then matrix_row = first + offset - 1 end
+    end
+    check(#table_lines == 4, "四行正文各自带竖分隔：got " .. #table_lines)
+    for _, line in ipairs(table_lines) do
+        check(sep_column(line) == expected, "面板里首个 │ 对齐：" .. line)
+        check(line:sub(-1) ~= " ", "表格行不靠空格收尾：" .. line)
+    end
+    local math_texts = {}
+    for _, mark in ipairs(marks()) do
+        local details = mark[4]
+        if details and details.hl_group == "PiMath" then
+            local line = api.nvim_buf_get_lines(view_buf(), mark[2], mark[2] + 1, false)[1] or ""
+            math_texts[#math_texts + 1] = line:sub(mark[3] + 1, details.end_col)
+        end
+    end
+    local covered = table.concat(math_texts, "\n")
+    check(covered:find("⎛ a │ b ⎞", 1, true) ~= nil, "补齐后矩阵首行高亮仍贴合")
+    check(covered:find("⎝ c │ d ⎠", 1, true) ~= nil, "补齐后矩阵续行高亮仍贴合")
+
+    -- 复制：光标停在矩阵行，复制仍是完整原文（只看本条回复内的矩阵行）
+    api.nvim_set_current_win(wide_win)
+    assert(matrix_row, "没有矩阵行")
+    api.nvim_win_set_cursor(wide_win, { matrix_row, 0 })
+    vim.cmd("PiCopy")
+    local copied = vim.fn.getreg(vim.v.register)
+    check(copied == reply, "复制保留补齐前原文：got " .. vim.inspect(copied))
+    back_to_prompt()
+
+    -- 窄窗：进入时宽度就窄，补齐后的表格行仍不超宽且列对齐
+    api.nvim_win_set_width(wide_win, 24)
+    vim.wait(60)
+    local before = api.nvim_buf_line_count(view_buf())
+    local narrow_job = #S.jobs
+    stub.stdout(S, narrow_job, start_message())
+    stub.stdout(S, narrow_job, text_update(reply))
+    stub.stdout(S, narrow_job, end_message(reply))
+    vim.wait(80)
+    local narrow_rows = {}
+    for _, line in ipairs(api.nvim_buf_get_lines(view_buf(), before, -1, false)) do
+        if line:find("│", 1, true) then narrow_rows[#narrow_rows + 1] = line end
+    end
+    check(#narrow_rows > 0, "窄窗里仍有表格行")
+    local narrow_expected = sep_column(narrow_rows[1])
+    for _, line in ipairs(narrow_rows) do
+        check(sep_column(line) == narrow_expected, "窄窗里首个 │ 仍对齐：" .. line)
+        check(markdown.width(line) <= 24, "窄窗补齐后不超宽：" .. line)
+    end
+    api.nvim_win_set_width(wide_win, saved_width)
+    vim.wait(60)
+end
+
 -- 反复开关面板不累积全局 autocmd
 local function check_reopen()
     local function count()
@@ -540,6 +967,15 @@ end
 local function run()
     check_blocks()
     check_stream_fence()
+    check_math()
+    check_math_stream()
+    check_math_disabled()
+    check_inline_multiline()
+    check_code_style()
+    check_math_fallback()
+    check_table_math()
+    check_table_stream()
+    check_table_padded()
     check_marks_range()
     check_reflow()
     check_copy()
@@ -555,6 +991,7 @@ end
 
 local ok, err = xpcall(run, debug.traceback)
 local messages = vim.fn.execute("messages")
+config.reset()
 vim.uv.chdir(ROOT)
 vim.fn.delete(DIR, "rf")
 if not ok then

@@ -160,7 +160,7 @@ local function run()
     -- 空草稿时扩展写入多行：文字出现但不发送、不抢焦点，下方组件贴末行
     wait_for("扩展写入空编辑器", function() return prompt_text() == "一\n二\n三" end)
     check(current_filetype() == "piprompt", "写入后焦点仍在提示输入框")
-    check(not view_text():find("> 一", 1, true), "扩展写入不会自动发送")
+    check(not ("\n" .. view_text() .. "\n"):find("\n" .. "一" .. "\n", 1, true), "扩展写入不会自动发送")
     check(windows().pidialog == nil and windows().piinput == nil, "界面更新不弹对话窗")
     wait_for("下方组件贴末行", function()
         local found = widgets()

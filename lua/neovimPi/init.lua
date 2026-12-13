@@ -1,8 +1,27 @@
 local api = vim.api
+local config = require("neovimPi.config")
+local theme = require("neovimPi.theme")
 local panel = require("neovimPi.panel")
 local piSession = require("neovimPi.session")
 local sessions = {}
 local M = {}
+
+-- 主题、风格或宽度变化后刷新已开面板的边线与状态栏
+local function refresh_panels()
+    for _, session in pairs(sessions) do panel.update_status(session) end
+end
+
+theme.on_change(refresh_panels)
+
+--- 可选配置：风格、图标集、公式开关、主题与高亮覆盖；零配置即可用。
+---@param opts { style: string|nil, icons: string|nil, renderLatex: boolean|nil, theme: string|nil, highlights: table|nil }|nil
+---@return table 生效后的配置
+function M.setup(opts)
+    opts = type(opts) == "table" and opts or {}
+    local applied = config.setup(opts)
+    theme.apply({ theme = opts.theme, highlights = opts.highlights })
+    return applied
+end
 
 local function project()
     if vim.b.piRoot then return vim.b.piRoot end

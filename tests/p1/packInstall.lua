@@ -151,7 +151,7 @@ local function main()
         '    return text and text:find("历史回复", 1, true) ~= nil',
         'end, "已安装版本载入会话历史")',
         "local text, view_buf = output()",
-        'check(text:find("> 历史提问", 1, true) ~= nil, "历史提问可见")',
+        'check(vim.tbl_contains(vim.split(text, string.char(10)), "历史提问"), "历史提问可见")',
         "local prompt_buf, prompt_win = prompt()",
         'check(vim.bo[view_buf].buftype == "nofile" and vim.bo[prompt_buf].buftype == "nofile", "面板使用普通缓冲区，不进入 Terminal")',
         'check(vim.wo[prompt_win].statusline ~= "", "输入框有状态栏")',

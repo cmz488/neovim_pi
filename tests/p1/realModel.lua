@@ -125,7 +125,7 @@ local function run()
     check(view_text():find("当前已是", 1, true) ~= nil, "选中当前级别时说明未改动")
     check(prompt_text() == "保留草稿", "成功后只去掉命令行，正文保留")
     check(current_filetype() == "piprompt", "菜单结束后焦点回到提示输入框")
-    check(not view_text():find("> /thinking", 1, true), "命令没有发给模型")
+    check(not ("\n" .. view_text() .. "\n"):find("\n" .. "/thinking" .. "\n", 1, true), "命令没有发给模型")
 
     -- 取消：Esc 关闭真实菜单，不改变状态
     local before = prompt_statusline()
@@ -163,7 +163,7 @@ local function run()
     else
         check(prompt_text() == "/model\n保留草稿", "缺少模型列表时原文不动")
     end
-    check(not view_text():find("> /model", 1, true), "模型命令没有发给模型")
+    check(not ("\n" .. view_text() .. "\n"):find("\n" .. "/model" .. "\n", 1, true), "模型命令没有发给模型")
     check(current_filetype() == "piprompt", "模型命令结束后焦点回到提示输入框")
 end
 

@@ -22,7 +22,24 @@
 
 插件通过 `pi --mode rpc` 与项目进程通信。它不加载自己的 pi 扩展，也不修改你的 pi 配置，无需调用 `setup()`。已在 macOS、Neovim 0.13.0 和 pi 1.8.0 上验证。
 
-### 从旧终端版升级
+### 面板外观
+
+默认使用 pi-tidy 风格的上下横线和 Unicode 图标。可选配置示例见下方。使用 Nerd Font 图标时，请为终端选择对应字体。
+
+```lua
+require("neovimPi").setup({
+  style = "rounded",
+  icons = "nerd",
+  renderLatex = true,
+  highlights = { PiUser = { fg = "#7cc4ff", bold = true } },
+})
+```
+
+默认跟随 Neovim 的 `background`，也可在 `setup` 中指定 `theme = "dark"` 或 `theme = "light"`。将 `style` 设为 `rails`、`icons` 设为 `unicode` 可恢复默认样式。圆角框在窄窗下简化，带竖边的正文按可用列宽折行。单击过程标题或按回车、Tab 切换折叠。失败原因和写入差异默认可见。
+
+行内公式用 `$x^2$`，独立公式用 `$$\frac{a}{b}$$`。公式以 Unicode 排版，可用 `renderLatex = false` 关闭。表格单元格也支持公式，矩阵按多行展示。`:PiCopy` 复制回复原文。
+
+## 从旧终端版升级
 
 早期版本在面板里嵌入交互式 pi 终端，用 TypeScript 扩展同步输入框，并转发按键与套接字。当前版本已移除这些路径：不再启动嵌入式终端，不加载插件专属 pi 扩展，不开输入套接字，也不转发终端按键。安装方式与 `init.lua` 的一行 `vim.pack.add` 不变，没有 `setup()` 选项需要迁移；旧终端缓冲区不再使用，草稿、会话与模型仍由 pi 管理。
 
@@ -110,7 +127,7 @@ sources = {
 
 ## 输出区
 
-打开面板时读取 pi 的会话历史，先显示最近一页，`:PiOlder` 往前多读一页并保持阅读位置。思考以 `[思考]` 开头，工具调用以 `[工具]` 开头，工具结果以 `[结果]` 开头。用户提示以 `>` 开头，回复正文按 Markdown 渲染：标题、列表、引用、表格和围栏代码块各带高亮，正文不含终端控制符；表格按窗口宽度重排，段落交给 `wrap` 折行，缩放窗口后自动重排。渲染不可用时退回可读正文。`:PiCopy` 只复制一条回复的原文：光标在输出区取光标所在回复，在输入区取最近回复，保留围栏与空行，不含折行填充、装饰线与颜色控制符；只有思考与工具调用的过程回复会被跳过：输出区只在光标之前找正文，之前没有就不复制、寄存器不变；输入区取全会话最近正文。命令失败以 `[错误]` 开头，stderr 日志以 `[stderr]` 开头，中断成功以 `[中断]` 开头，进程退出以 `[退出]` 开头。草稿只在请求确认且未再编辑时清空：发送失败、等待确认超时或发送后继续输入都会保留当前文字。输入框被 `:close`、`:bdelete`、`:bwipeout` 单独关掉后只恢复一个输入框，草稿与光标回到原处；主动隐藏或退出不重建。更多说明见 `:help neovim_pi`。
+打开面板时读取 pi 的会话历史，先显示最近一页，`:PiOlder` 往前多读一页并保持阅读位置。思考以 `[思考]` 开头，工具调用以 `[工具]` 开头，工具结果以 `[结果]` 开头。用户提示和助手回复用独立标题区分，回复正文按 Markdown 渲染：标题、列表、引用、表格和围栏代码块各带高亮，正文不含终端控制符；表格按窗口宽度重排，段落交给 `wrap` 折行，缩放窗口后自动重排。渲染不可用时退回可读正文。`:PiCopy` 只复制一条回复的原文：光标在输出区取光标所在回复，在输入区取最近回复，保留围栏与空行，不含折行填充、装饰线与颜色控制符；只有思考与工具调用的过程回复会被跳过：输出区只在光标之前找正文，之前没有就不复制、寄存器不变；输入区取全会话最近正文。命令失败以 `[错误]` 开头，stderr 日志以 `[stderr]` 开头，中断成功以 `[中断]` 开头，进程退出以 `[退出]` 开头。草稿只在请求确认且未再编辑时清空：发送失败、等待确认超时或发送后继续输入都会保留当前文字。输入框被 `:close`、`:bdelete`、`:bwipeout` 单独关掉后只恢复一个输入框，草稿与光标回到原处；主动隐藏或退出不重建。更多说明见 `:help neovim_pi`。
 
 ## 当前范围
 
@@ -130,6 +147,9 @@ nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/isolation.lua
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/prompt.lua
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/history.lua
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/markdown.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/latex.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/messageView.lua
+nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/theme.lua
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/folding.lua
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/tools.lua
 nvim --headless -i NONE -u tests/minimal.lua -l tests/p1/status.lua

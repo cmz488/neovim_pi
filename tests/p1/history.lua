@@ -29,6 +29,33 @@ end
 
 local function output_win() return vim.fn.bufwinid(output_buf()) end
 
+-- 装饰只存在于 extmark 虚拟行：取出来才能验证标题与边线，正文不含它们
+local function decorations()
+    local buf = output_buf()
+    local ns = api.nvim_get_namespaces()["neovimPiMessageView"]
+    if not buf or not ns then return {} end
+    local rows = {}
+    for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
+        for _, line in ipairs((mark[4] or {}).virt_lines or {}) do
+            local chunks = {}
+            for _, chunk in ipairs(line) do chunks[#chunks + 1] = chunk[1] or "" end
+            rows[#rows + 1] = table.concat(chunks)
+        end
+    end
+    return rows
+end
+
+--- 边框上的角色标题，按标题名索引。
+local function titles()
+    local found = {}
+    for _, line in ipairs(decorations()) do
+        for _, name in ipairs({ "你", "助手" }) do
+            if line:find(name, 1, true) then found[name] = line end
+        end
+    end
+    return found
+end
+
 local function visible_lines()
     local count = 0
     for _, line in ipairs(api.nvim_buf_get_lines(output_buf(), 0, -1, false)) do
@@ -149,7 +176,8 @@ local function check_kinds()
         tool_result("read", "文件内容"),
     })
     local text = output()
-    check(text:find("> 用户问一句", 1, true) ~= nil, "用户消息带提示符")
+    check(text:find("用户问一句", 1, true) ~= nil, "用户消息正文可见")
+    check(titles()["你"] ~= nil, "用户标题带你")
     check(text:find("我来看看", 1, true) ~= nil, "回复正文原样显示")
     check(text:find("思考 1 段", 1, true) ~= nil, "思考由过程摘要承载")
     check(text:find("读取 1", 1, true) ~= nil, "工具调用计入过程摘要")
@@ -159,6 +187,8 @@ local function check_kinds()
     check(text:find("[结果] read", 1, true) == nil, "关联后的结果不额外插入条目")
     check(text:find("系统提示不出现", 1, true) == nil, "系统消息不写进输出区")
     check(text:find("过程", 1, true) < text:find("我来看看", 1, true), "过程摘要排在正文之前")
+    check(titles()["助手"] ~= nil, "助手标题默认写助手")
+    check(not text:find("╭", 1, true) and not text:find("─", 1, true), "边线不进入正文")
 
     local win = output_win()
     api.nvim_set_current_win(win)
@@ -198,7 +228,7 @@ local function check_error_without_process()
     check(text:find("oops", 1, true) ~= nil, "错误信息保留")
     check(count_of(text, "oops") == 1, "错误提示只出现一次")
     check(text:find("过程 ·", 1, true) == nil, "无过程时不插空摘要")
-    check(text:find("> 问一句", 1, true) ~= nil, "用户消息仍在")
+    check(text:find("问一句", 1, true) ~= nil, "用户消息仍在")
 end
 
 -- 乱序历史：toolResult 先于调用到达时按 toolCallId 回填，未关联时兜底单列
@@ -250,9 +280,9 @@ end
 local function check_pages()
     local job = reset()
     respond(job, build_history(23)) -- 46 条，一页 20 条
-    check(output():find("历史回复 23\n", 1, true) ~= nil, "第一屏显示最近的历史")
-    check(output():find("历史回复 13\n", 1, true) == nil, "第一屏不显示更早的历史")
-    check(count_of(output(), "历史回复 23\n") == 1, "历史不重复")
+    check(output():find("历史回复 23", 1, true) ~= nil, "第一屏显示最近的历史")
+    check(output():find("历史回复 13", 1, true) == nil, "第一屏不显示更早的历史")
+    check(count_of(output(), "历史回复 23") == 1, "历史不重复")
 
     local win = output_win()
     api.nvim_set_current_win(win)
@@ -264,14 +294,14 @@ local function check_pages()
     vim.cmd("PiOlder")
     local after_top = vim.fn.line("w0", win)
     local after_text = api.nvim_buf_get_lines(buf, after_top - 1, after_top, false)[1]
-    check(output():find("历史回复 4\n", 1, true) ~= nil, "翻页后能读到更早的历史")
-    check(output():find("历史回复 3\n", 1, true) == nil, "翻页只多加载一页")
+    check(output():find("历史回复 4", 1, true) ~= nil, "翻页后能读到更早的历史")
+    check(output():find("历史回复 3", 1, true) == nil, "翻页只多加载一页")
     check(after_text == before_text, "翻页后阅读位置保持")
     check(after_top > before_top, "翻页后顶部行号下移")
-    check(count_of(output(), "历史回复 4\n") == 1, "翻页后历史不重复")
+    check(count_of(output(), "历史回复 4") == 1, "翻页后历史不重复")
 
     vim.cmd("PiOlder")
-    check(output():find("历史回复 1\n", 1, true) ~= nil, "再翻一页读到最早的历史")
+    check(output():find("历史回复 1", 1, true) ~= nil, "再翻一页读到最早的历史")
     local total = output()
     vim.cmd("PiOlder")
     check(vim.fn.execute("messages"):find("已经是最早的历史", 1, true) ~= nil, "到顶后提示没有更早的历史")
@@ -302,7 +332,7 @@ local function check_interleave()
     check(text:find("历史回复", 1, true) ~= nil and text:find("实时回复", 1, true) ~= nil, "历史与实时正文都在")
     check(text:find("历史回复", 1, true) < text:find("实时回复", 1, true), "历史排在实时之前")
     check(count_of(text, "实时回复") == 1 and count_of(text, "历史回复") == 1, "交错后不重复")
-    check(text:find("> 实时提问", 1, true) > text:find("历史回复", 1, true), "实时提问排在历史之后")
+    check(text:find("实时提问", 1, true) > text:find("历史回复", 1, true), "实时提问排在历史之后")
 end
 
 -- 重入：重开面板不重复订阅、不重复插入
@@ -424,7 +454,7 @@ local function check_branch()
     local text = output()
     check(text:find("主线回复", 1, true) ~= nil and text:find("当前分支回复", 1, true) ~= nil, "沿 leafId 回溯出完整当前链")
     check(text:find("废弃分支", 1, true) == nil, "废弃分支的消息不串入")
-    check(count_of(text, "> 主线问题") == 1, "回溯经过非消息节点仍连续")
+    check(count_of(text, "主线问题") == 1, "回溯经过非消息节点仍连续")
 end
 
 local function start_of(timestamp)
@@ -462,7 +492,7 @@ local function check_overlap()
     }, true, "d4")
     local text = output()
     check(count_of(text, "重叠回复") == 1, "历史里已有的消息不再从排队事件重放")
-    check(count_of(text, "> 重复的话") == 2, "同文但不同消息各自保留")
+    check(count_of(text, "重复的话") == 2, "同文但不同消息各自保留")
     check(count_of(text, "第一次回复") == 1, "历史其它消息照常显示")
 end
 

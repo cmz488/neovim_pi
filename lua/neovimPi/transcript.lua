@@ -1,6 +1,7 @@
 local api = vim.api
-local markdown = require("neovimPi.markdown")
+local messageView = require("neovimPi.messageView")
 local process = require("neovimPi.process")
+local processView = require("neovimPi.processView")
 local M = {}
 
 -- Markdown 高亮：只上色，不改动正文文本
@@ -33,9 +34,8 @@ end
 
 define_highlights()
 
--- 条目类型的行首标记；回复正文不加标记，便于复制原文
+-- 条目类型的行首标记；用户与回复正文不加标记，装饰由 messageView 承载
 local PREFIX = {
-    user = "> ",
     error = "[错误] ",
     stderr = "[stderr] ",
     exit = "[退出] ",
@@ -96,36 +96,32 @@ local function view_width(session)
 end
 
 --- 渲染正文：助手回复走 Markdown，其他条目保留原样文本。
+--- 行首类型标记交给 messageView，折行时前缀与正文一起算宽度。
 ---@return string[] lines
 ---@return table[] marks 相对行号的样式片段
 local function render_entry(session, entry)
-    local text = entry.text or ""
-    local renderer = markdown.render
-    if entry.kind ~= "assistant" then renderer = markdown.plain end
-    local ok, result = pcall(renderer, text, view_width(session))
-    if not ok or type(result) ~= "table" or type(result.lines) ~= "table" then
-        result = markdown.plain(text) -- 渲染不可用时降级成可读正文
-    end
-    entry.open = result.open
-    local prefix = PREFIX[entry.kind] or ""
-    local lines = {}
-    for _, line in ipairs(result.lines) do
-        lines[#lines + 1] = prefix .. line
-    end
-    lines[#lines + 1] = ""
-    local marks = {}
-    local shift = markdown.width(prefix)
-    for _, mark in ipairs(result.marks or {}) do
-        marks[#marks + 1] = { row = mark.row, col = mark.col + shift, end_col = mark.end_col + shift, group = mark.group }
-    end
-    return lines, marks
+    return messageView.rows(entry, view_width(session), PREFIX[entry.kind] or "")
+end
+
+--- 给一条条目挂上装饰；上一条的类型决定轮内留白。
+local function decorate(session, buf, entry, width)
+    local previous = session.entries[(entry.index or 1) - 1]
+    messageView.attach(buf, entry, width or view_width(session), entry.start == 1,
+        previous and previous.kind or nil)
+end
+
+--- 行数变化会挪动下一条的边界，重挂它，标题与边框才跟着正文走。
+local function refresh_follower(session, entry)
+    local buf = loaded_view(session)
+    local follower = session.entries[(entry.index or 0) + 1]
+    if not buf or not follower or not follower.start then return end
+    decorate(session, buf, follower)
 end
 
 local function entry_lines(session, entry)
     if entry.kind == "process" then
-        local lines, rowmap = process.render(entry.turn, view_width(session))
+        local lines, rowmap = processView.render(entry.turn, view_width(session))
         entry.rowmap = rowmap
-        lines[#lines + 1] = ""
         return lines
     end
     local lines, marks = render_entry(session, entry)
@@ -133,9 +129,13 @@ local function entry_lines(session, entry)
     return lines
 end
 
+--- 是否停在末尾：光标在末行就算，窗口末行与缓冲区行数一并参考。
+--- 跟随输出时我们把光标放在末行，只按窗口末行判断会在窗口没有重绘时误判。
 local function at_bottom(win)
     local buf = api.nvim_win_get_buf(win)
-    return vim.fn.line("w$", win) >= api.nvim_buf_line_count(buf)
+    local count = api.nvim_buf_line_count(buf)
+    if api.nvim_win_get_cursor(win)[1] >= count then return true end
+    return vim.fn.line("w$", win) >= count
 end
 
 -- 只替换变化的行；窗口停在末尾时继续跟随新内容
@@ -150,8 +150,9 @@ local function paint_marks(session, entry)
             local from = math.max(0, math.min(mark.col or 0, #line))
             local to = math.max(from, math.min(mark.end_col or from, #line))
             if to > from then
+                -- 贴住行首：行内容被替换时高亮留在原行，不漂到下一条
                 pcall(api.nvim_buf_set_extmark, buf, namespace, row, from, {
-                    end_col = to, hl_group = mark.group, priority = 10,
+                    end_col = to, hl_group = mark.group, priority = 10, right_gravity = false,
                 })
             end
         end
@@ -185,45 +186,59 @@ local function insert_entry(session, entry)
     local empty = api.nvim_buf_line_count(buf) == 1
         and api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""
     entry.start = empty and 1 or api.nvim_buf_line_count(buf) + 1
-    write_region(session, entry.start, empty and 1 or 0, lines)
     entry.lines = lines
+    write_region(session, entry.start, empty and 1 or 0, lines)
     paint_marks(session, entry)
+    decorate(session, buf, entry)
     return entry
 end
 
 local function update_entry(session, entry)
-    if not loaded_view(session) or not entry.start then return entry end
+    local buf = loaded_view(session)
+    if not buf or not entry.start then return entry end
     local lines = entry_lines(session, entry)
     local old = entry.lines or {}
     local common = 0
     while common < #old and common < #lines and old[common + 1] == lines[common + 1] do
         common = common + 1
     end
-    if common == #old and common == #lines then return entry end
+    -- 正文没变时只刷新上色与装饰，避免多余行改动
+    if common == #old and common == #lines then
+        decorate(session, buf, entry)
+        return entry
+    end
     local tail = {}
     for index = common + 1, #lines do tail[#tail + 1] = lines[index] end
     write_region(session, entry.start + common, #old - common, tail)
-    api.nvim_buf_clear_namespace(session.view, namespace, entry.start - 1, entry.start - 1 + #lines)
-    paint_marks(session, entry)
-    local delta = #lines - #old
     entry.lines = lines
+    api.nvim_buf_clear_namespace(buf, namespace, entry.start - 1, entry.start - 1 + #lines)
+    paint_marks(session, entry)
+    decorate(session, buf, entry)
+    local delta = #lines - #old
     for index = entry.index + 1, #session.entries do
         local later = session.entries[index]
         later.start = later.start + delta
     end
+    if delta ~= 0 then refresh_follower(session, entry) end
     return entry
 end
 
 local function detach(session, entry)
     if session.entries[entry.index] ~= entry then return end
     local count = #entry.lines
-    if loaded_view(session) and entry.start then write_region(session, entry.start, count, {}) end
+    local buf = loaded_view(session)
+    if buf and entry.start then
+        -- 上边线挂在条目首行之前那一行，竖边挂在被删的行上，删行本身带不走它们
+        messageView.clear_range(buf, entry.start, entry.start + count - 1)
+        write_region(session, entry.start, count, {})
+    end
     table.remove(session.entries, entry.index)
     for index = entry.index, #session.entries do
         local later = session.entries[index]
         later.index = index
         if later.start then later.start = later.start - count end
     end
+    if loaded_view(session) then refresh_follower(session, entry) end
 end
 
 local function add(session, kind, text)
@@ -235,10 +250,10 @@ function M.banner(session, root)
     add(session, "banner", "pi 已连接 · " .. root)
 end
 
---- 本地记录用户发出的提示。
+--- 本地记录用户发出的提示；时间就是这次发送的本地时刻。
 ---@return table|nil entry
 function M.add_user(session, text)
-    return add(session, "user", text)
+    return insert_entry(session, { kind = "user", text = text, at = os.time() })
 end
 
 --- 撤回已回显但未被 pi 接受的提示，输出区不留下假记录。
@@ -292,7 +307,7 @@ end
 function M.ensure_process(session)
     if session.process_entry then return session.process_entry end
     if not session.turn then return end
-    local lines = process.render(session.turn, view_width(session))
+    local lines = processView.render(session.turn, view_width(session))
     if #lines == 0 then return end
     local entry = insert_entry(session, { kind = "process", turn = session.turn })
     -- 正文先到时把过程条目挪到它前面，摘要始终排在正文之上
@@ -373,7 +388,20 @@ local function paint(session, lines)
     vim.bo[buf].modified = false
 end
 
+--- 行号在重排后会指向别的内容：按旧行文本重新找同一行，找不到才用行号算术的结果。
+---@return integer|nil 1 起的新行号
+local function relocate(lines, needle, from)
+    if not needle or needle == "" then return end
+    for index = from, #lines do
+        if lines[index] == needle then return index end
+    end
+    for index = math.min(from - 1, #lines), 1, -1 do
+        if lines[index] == needle then return index end
+    end
+end
+
 --- 重绘全部条目；added 是顶部新增的行数，用来保持阅读位置。
+--- 折行与折叠会改变上方行数，热行号会漂；有旧行文本时按文本钉住阅读位置。
 function M.redraw(session, added)
     local buf = loaded_view(session)
     if not buf then
@@ -383,6 +411,12 @@ function M.redraw(session, added)
     local win = win_of(session)
     local saved = win and api.nvim_win_call(win, function() return vim.fn.winsaveview() end) or nil
     local at_end = win and at_bottom(win)
+    local anchor_top, anchor_cursor
+    if saved then
+        local current = api.nvim_buf_get_lines(buf, 0, -1, false)
+        anchor_top = current[tonumber(saved.topline) or 1]
+        anchor_cursor = current[tonumber(saved.lnum) or 1]
+    end
     local lines = {}
     for index, entry in ipairs(session.entries or {}) do
         entry.index = index
@@ -392,8 +426,13 @@ function M.redraw(session, added)
     end
     if #lines == 0 then lines = { "" } end
     api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
+    messageView.clear(buf)
     paint(session, lines)
-    for _, entry in ipairs(session.entries or {}) do paint_marks(session, entry) end
+    local width = view_width(session)
+    for _, entry in ipairs(session.entries or {}) do
+        paint_marks(session, entry)
+        decorate(session, buf, entry, width)
+    end
     if not win then return end
     api.nvim_win_call(win, function()
         if at_end then
@@ -401,7 +440,10 @@ function M.redraw(session, added)
             return
         end
         local top = math.max(1, (tonumber(saved.topline) or 1) + (added or 0))
-        local lnum = math.min((tonumber(saved.lnum) or 1) + (added or 0), api.nvim_buf_line_count(buf))
+        local lnum = math.max(1, math.min((tonumber(saved.lnum) or 1) + (added or 0), api.nvim_buf_line_count(buf)))
+        top = math.min(top, api.nvim_buf_line_count(buf))
+        top = relocate(lines, anchor_top, top) or top
+        lnum = relocate(lines, anchor_cursor, lnum) or lnum
         vim.fn.winrestview({ topline = top, lnum = lnum, col = saved.col, curswant = saved.curswant })
     end)
 end
@@ -518,6 +560,7 @@ function M.clear(session)
     local buf = session.view
     if not buf or not api.nvim_buf_is_valid(buf) or not api.nvim_buf_is_loaded(buf) then return end
     api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
+    messageView.clear(buf)
     vim.bo[buf].modifiable = true
     api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
     vim.bo[buf].modifiable = false
@@ -581,6 +624,9 @@ function M.finish_assistant(session, message)
     for index, block in ipairs(content) do blocks[index - 1] = block end
     entry.blocks = blocks
     entry.text = M.summary(blocks)
+    -- 标题用 pi 实际给出的模型名与时间，历史与实时同源
+    if type(message.model) == "string" and message.model ~= "" then entry.model = message.model end
+    if type(message.timestamp) == "number" then entry.at = message.timestamp end
     if entry.text == "" then return detach(session, entry) end
     update_entry(session, entry)
 end

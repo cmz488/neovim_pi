@@ -130,6 +130,61 @@ local function check_missing()
     check(count_of(text, "·") == 0, "没有内容时不留分隔符")
 end
 
+-- 状态片段：主题组与图标由运行状态决定，宽度不够时先缩装饰再丢字段
+local function check_segments()
+    local status = require("neovimPi.status")
+    local config = require("neovimPi.config")
+    config.reset()
+
+    --- 拼接后的纯文本，与面板拼装方式一致。
+    ---@param pieces { text: string }[]
+    ---@return string
+    local function joined(pieces)
+        local texts = {}
+        for _, piece in ipairs(pieces) do texts[#texts + 1] = piece.text end
+        return table.concat(texts)
+    end
+
+    local idle = status.segments({ state = "idle" }, 80, {})
+    check(#idle == 1 and idle[1].group == "PiMuted", "空闲用次要色")
+    check(status.segments({ state = "running" }, 80, {})[1].group == "PiPrompt", "生成中用面板强调色")
+    check(status.segments({ state = "waiting" }, 80, {})[1].group == "PiAssistant", "等待输入用助手色")
+    check(status.segments({ state = "loading" }, 80, {})[1].group == "PiMuted", "读取状态用次要色")
+
+    local exited = status.segments({ state = "exited", code = 3 }, 80, {})
+    check(exited[1].group == "PiError", "异常退出用错误色")
+    check(exited[1].text:find("异常退出 3", 1, true) ~= nil, "异常退出带状态码")
+    check(exited[1].text:find(config.icon("error"), 1, true) ~= nil, "异常退出用配置里的错误图标")
+    check(status.segments({ state = "未知状态" }, 80, {})[1].group == "PiMuted", "未知状态退回次要色")
+
+    local full = { state = "waiting", model = "模型乙", thinking = "high", context = { percent = 30 } }
+    local groups = {}
+    for _, piece in ipairs(status.segments(full, 80, {})) do
+        groups[#groups + 1] = piece.group
+    end
+    check(vim.tbl_contains(groups, "PiThinking"), "思考用思考色")
+    check(vim.tbl_contains(groups, "PiMuted"), "模型与上下文用次要色")
+    check(vim.tbl_contains(groups, "PiBorder"), "分隔符用边线色")
+
+    -- 31 列：先缩装饰与空格，状态、模型、思考全部保留
+    local narrow_pieces = status.segments(full, 31, {})
+    local narrow = joined(narrow_pieces)
+    check(narrow:find("等待输入", 1, true) ~= nil, "31 列保住运行状态")
+    check(narrow:find("模型乙", 1, true) ~= nil, "31 列保住模型")
+    check(narrow:find("思考 high", 1, true) ~= nil, "31 列保住思考级别")
+    check(narrow:find("上下文", 1, true) == nil, "31 列先丢上下文")
+    check(narrow:find("●", 1, true) == nil, "缩装饰时先去掉状态字形")
+    check(vim.fn.strdisplaywidth(narrow) <= 31, "31 列的片段不超宽")
+    check(narrow == status.format(full, 31, {}), "片段与纯文本一致")
+    check(#status.segments(full, 12, {}) == 1, "极窄时只留运行状态")
+
+    -- 扩展设置的状态排在后面，同样带主题组
+    local extra = status.segments({ state = "idle" }, 60, { { text = "扩展状态", priority = 2 } })
+    local last = extra[#extra]
+    check(#extra == 3 and last.text:find("扩展状态", 1, true) ~= nil and last.group == "PiMuted",
+        "扩展状态跟在状态后面")
+end
+
 -- 运行状态切换：生成中、等待输入、异常退出
 local function check_states()
     local job = reset()
@@ -474,6 +529,7 @@ end
 local function run()
     check_initial()
     check_missing()
+    check_segments()
     check_states()
     check_stale_snapshot()
     check_stale_fields()

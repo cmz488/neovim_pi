@@ -1,4 +1,5 @@
 -- 面板状态：只记录 pi 实际返回的模型、思考级别、上下文与运行状态
+local config = require("neovimPi.config")
 local M = {}
 
 -- JSON null 解码为 vim.NIL，一律当作缺失
@@ -13,6 +14,23 @@ local STATE_TEXT = {
     running = "生成中",
     waiting = "等待输入",
     exited = "异常退出",
+}
+
+-- 状态前的小字形；退出用配置里的错误图标，其余是固定的运行指示
+local STATE_GLYPH = {
+    loading = "◌",
+    idle = "○",
+    running = "◉",
+    waiting = "●",
+}
+
+-- 状态对应的主题组：生成中用面板强调色，异常退出用错误色
+local STATE_GROUP = {
+    loading = "PiMuted",
+    idle = "PiMuted",
+    running = "PiPrompt",
+    waiting = "PiAssistant",
+    exited = "PiError",
 }
 
 --- 新建状态；未取到数据前保持未知。
@@ -130,55 +148,151 @@ function M.disposition_starts_run(response)
     return disposition == "started" or disposition == "queued"
 end
 
---- 状态栏文本；窄窗时按优先级丢弃低价值片段。
----@param status table
----@param width integer|nil 可用列数
----@param extra { text: string, priority: number }[]|nil 扩展设置的状态
+--- 状态前的小字形；配置里的错误图标用于异常退出。
+---@param state string
 ---@return string
-function M.format(status, width, extra)
+function M.state_glyph(state)
+    if state == "exited" then return config.icon("error") end
+    return STATE_GLYPH[state] or STATE_GLYPH.loading
+end
+
+--- 带高亮组的状态片段：状态、模型、思考、上下文与扩展状态。
+---@param status table
+---@param extra { text: string, priority: number }[]|nil 扩展设置的状态
+---@return { text: string, glyph: string|nil, group: string, priority: number }[]
+function M.parts(status, extra)
     local parts = {
-        { text = M.state_text(status), priority = 1 },
-        { text = status.model, priority = 2 },
-        { text = status.thinking and ("思考 " .. status.thinking) or nil, priority = 3 },
-        { text = M.context_text(status.context), priority = 4 },
+        { text = M.state_text(status), glyph = M.state_glyph(status.state), group = STATE_GROUP[status.state] or "PiMuted", priority = 1 },
+        { text = status.model, group = "PiMuted", priority = 2 },
+        { text = status.thinking and ("思考 " .. status.thinking) or nil, group = "PiThinking", priority = 3 },
+        { text = M.context_text(status.context), group = "PiMuted", priority = 4 },
     }
     for _, part in ipairs(extra or {}) do
-        parts[#parts + 1] = { text = part.text, priority = part.priority or 5 }
-    end
-    local limit = tonumber(width)
-    local function compose(list)
-        local pieces = {}
-        for _, part in ipairs(list) do pieces[#pieces + 1] = part.text end
-        return " " .. table.concat(pieces, " · ") .. " "
+        parts[#parts + 1] = { text = part.text, group = "PiMuted", priority = part.priority or 5 }
     end
     local kept = {}
     for _, part in ipairs(parts) do
         if part.text and part.text ~= "" then kept[#kept + 1] = part end
     end
-    local text = compose(kept)
-    if not limit then return text end
-    while #kept > 1 and vim.fn.strdisplaywidth(text) > limit do
+    return kept
+end
+
+-- 排版档位：依次去掉状态字形、片段空格与分隔符空格，实在放不下才丢真实字段
+local LEVELS = {
+    { glyph = true, padding = true, separator = "·" },
+    { glyph = false, padding = true, separator = "·" },
+    { glyph = false, padding = "edges", separator = " · " },
+    { glyph = false, padding = false, separator = " · " },
+}
+
+--- 按当前档位给每个片段加图标与空格；量宽与渲染共用这一份规则。
+---@param list { text: string, glyph: string|nil }[]
+---@param level table
+---@return { text: string, group: string }[]
+local function pieces_of(list, level)
+    local pieces = {}
+    for _, part in ipairs(list) do
+        local text = part.text
+        if level.glyph and part.glyph and part.glyph ~= "" then text = part.glyph .. " " .. text end
+        if level.padding == true then text = " " .. text .. " " end
+        pieces[#pieces + 1] = { text = text, group = part.group }
+    end
+    -- 只在首尾留空格时，与边线相接的那一格由首尾片段提供
+    if level.padding == "edges" and #pieces > 0 then
+        pieces[1].text = " " .. pieces[1].text
+        pieces[#pieces].text = pieces[#pieces].text .. " "
+    end
+    return pieces
+end
+
+--- 用当前档位拼成一行纯文本。
+---@param list table
+---@param level table
+---@return string
+local function compose(list, level)
+    local texts = {}
+    for _, piece in ipairs(pieces_of(list, level)) do texts[#texts + 1] = piece.text end
+    return table.concat(texts, level.separator)
+end
+
+--- 最紧凑档位下仍超宽时的字符裁剪。
+---@param text string
+---@param limit integer
+---@return string
+local function clip(text, limit)
+    local keep, used = {}, 0
+    for index = 1, vim.fn.strchars(text) do
+        local char = vim.fn.strcharpart(text, index - 1, 1)
+        local size = vim.fn.strdisplaywidth(char)
+        if used + size > limit - 1 then break end
+        keep[#keep + 1] = char
+        used = used + size
+    end
+    return table.concat(keep) .. "…"
+end
+
+--- 选择放得下的档位；都放不下时返回 nil。
+---@param list table
+---@param limit integer
+---@return string|nil text
+---@return table|nil level
+local function fitting(list, limit)
+    for _, level in ipairs(LEVELS) do
+        local text = compose(list, level)
+        if vim.fn.strdisplaywidth(text) <= limit then return text, level end
+    end
+end
+
+--- 按宽度裁剪：先缩装饰与空格，再丢优先级最低的片段。
+---@param kept { text: string, glyph: string|nil, group: string, priority: number }[]
+---@param width integer|nil 可用列数
+---@return table[] parts 保留的片段
+---@return string text 与状态栏完全一致的纯文本
+---@return table level 生效的排版档位
+local function layout(kept, width)
+    local limit = tonumber(width)
+    if not limit then return kept, compose(kept, LEVELS[1]), LEVELS[1] end
+    local text, level = fitting(kept, limit)
+    while not text and #kept > 1 do
         -- 丢掉当前优先级最低的一项
         local drop, index = -1, 1
         for position, part in ipairs(kept) do
             if part.priority > drop then drop, index = part.priority, position end
         end
         table.remove(kept, index)
-        text = compose(kept)
+        text, level = fitting(kept, limit)
     end
-    if vim.fn.strdisplaywidth(text) > limit and limit > 4 then
-        -- 只剩状态也要压到窗口宽度内
-        local keep, used = {}, 0
-        for index = 1, vim.fn.strchars(text) do
-            local char = vim.fn.strcharpart(text, index - 1, 1)
-            local size = vim.fn.strdisplaywidth(char)
-            if used + size > limit - 1 then break end
-            keep[#keep + 1] = char
-            used = used + size
-        end
-        text = table.concat(keep) .. "…"
+    local smallest = LEVELS[#LEVELS]
+    if text then return kept, text, level end
+    -- 只剩状态也压到窗口宽度内，裁剪后只保留首片段
+    local clipped = limit > 4 and clip(compose(kept, smallest), limit) or ""
+    local first = kept[1]
+    return { { text = vim.trim(clipped), group = first and first.group or "PiMuted", priority = 1 } }, clipped, smallest
+end
+
+--- 状态栏文本；窄窗时先缩装饰，再按优先级丢弃低价值片段。
+---@param status table
+---@param width integer|nil 可用列数
+---@param extra { text: string, priority: number }[]|nil 扩展设置的状态
+---@return string
+function M.format(status, width, extra)
+    return (select(2, layout(M.parts(status, extra), width)))
+end
+
+--- 状态栏片段：已含图标、空格与分隔符，面板直接拼进状态栏；宽度与 format 一致。
+---@param status table
+---@param width integer|nil 可用列数
+---@param extra { text: string, priority: number }[]|nil 扩展设置的状态
+---@return { text: string, group: string }[] pieces
+---@return string text
+function M.segments(status, width, extra)
+    local parts, text, level = layout(M.parts(status, extra), width)
+    local out = {}
+    for index, piece in ipairs(pieces_of(parts, level)) do
+        if index > 1 then out[#out + 1] = { text = level.separator, group = "PiBorder" } end
+        out[#out + 1] = piece
     end
-    return text
+    return out, text
 end
 
 return M
