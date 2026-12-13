@@ -22,3 +22,8 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
         if package.loaded.neovimPi then require("neovimPi").shutdown() end
     end,
 })
+
+-- :restart 前把面板交给新进程：进程、会话与草稿都由 pi 和这里的交接恢复
+local restart = require("neovimPi.restart")
+restart.pending()
+restart.setup()

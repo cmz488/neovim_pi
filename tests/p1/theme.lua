@@ -446,8 +446,7 @@ local function check_keys()
 end
 
 -- 真实鼠标：带界面子进程里单击折叠、拖动仍然选择
-local function check_real_mouse()
-    vim.fn.jobstart, vim.fn.chansend, vim.fn.jobstop, vim.fn.executable =
+local function check_real_mouse()    vim.fn.jobstart, vim.fn.chansend, vim.fn.jobstop, vim.fn.executable =
         real.jobstart, real.chansend, real.jobstop, real.executable
     local env = {
         HOME = DIR .. "/home",
@@ -631,6 +630,214 @@ local function check_real_mouse()
     if not ok then error(err) end
 end
 
+-- 全局状态栏（lualine 常用 laststatus=3）：状态必须留在输入框自己身上
+local function check_global_statusline()
+    local env = {
+        HOME = DIR .. "/home",
+        XDG_CONFIG_HOME = DIR .. "/config",
+        XDG_DATA_HOME = DIR .. "/data",
+        XDG_STATE_HOME = DIR .. "/state",
+        XDG_CACHE_HOME = DIR .. "/cache",
+        PI_CODING_AGENT_DIR = DIR .. "/pi",
+    }
+    vim.fn.mkdir(env.HOME, "p")
+    local h = harness.start({ root = ROOT, cwd = PROJECT, env = env, columns = 100, lines = 30, timeout = 8000 })
+    local ok, err = pcall(function()
+        -- 子进程里的读屏与应答工具：逐格读回输入框占据的屏幕区域与全局底栏
+        h.live([[
+            local root = ...
+            local api = vim.api
+            local module = dofile(root .. "/tests/p1/stub.lua")
+            _G.PI_MODULE = module
+            _G.PI_STUB = module.install()
+            _G.PI_SCREEN = function(filetype)
+                local function win_of(name)
+                    for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+                        if vim.bo[api.nvim_win_get_buf(win)].filetype == name then return win end
+                    end
+                end
+                local win = win_of(filetype)
+                assert(win, "没有 " .. filetype .. " 窗口")
+                local pos, height, width = api.nvim_win_get_position(win), api.nvim_win_get_height(win),
+                    api.nvim_win_get_width(win)
+                local function cells(row, from, to)
+                    local out = {}
+                    for column = from, to do out[#out + 1] = vim.fn.screenstring(row, column) end
+                    return table.concat(out)
+                end
+                local rows = {}
+                for row = pos[1] + 1, pos[1] + height do
+                    rows[#rows + 1] = cells(row, pos[2] + 1, pos[2] + width)
+                end
+                -- 全局状态栏固定画在最后一行之上
+                local bottom = cells(vim.o.lines - vim.o.cmdheight, 1, vim.o.columns)
+                return {
+                    rows = rows,
+                    text = table.concat(rows, "\n"),
+                    bottom = bottom,
+                    width = width,
+                    -- 局部值：空串表示交回全局状态栏
+                    statusline = api.nvim_get_option_value("statusline", { scope = "local", win = win }),
+                    winbar = vim.wo[win].winbar,
+                }
+            end
+            _G.PI_ANSWER = function(kind, data)
+                local module, stub = _G.PI_MODULE, _G.PI_STUB
+                local list = module.of_type(stub, #stub.jobs, kind)
+                local request = list[#list]
+                assert(request, "没有向 pi 请求 " .. kind)
+                module.stdout(stub, #stub.jobs, module.record({
+                    id = request.id, type = "response", command = kind, success = true, data = data,
+                }))
+                vim.wait(60)
+            end
+            _G.PI_EVENT = function(value)
+                _G.PI_MODULE.stdout(_G.PI_STUB, #_G.PI_STUB.jobs, _G.PI_MODULE.record(value))
+                vim.wait(60)
+            end
+            _G.PI_EDITOR = function()
+                for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+                    local filetype = vim.bo[api.nvim_win_get_buf(win)].filetype
+                    if filetype ~= "pioutput" and filetype ~= "piprompt" then return win end
+                end
+            end
+        ]], { ROOT })
+
+        h.live([[
+            vim.o.laststatus = 3
+            vim.cmd("PiChat")
+            dofile((... .. "/tests/p1/stub.lua")).answer_history(_G.PI_STUB, #_G.PI_STUB.jobs, {})
+            vim.wait(80)
+            for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+                if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "piprompt" then
+                    vim.api.nvim_win_set_width(win, 60)
+                end
+            end
+            vim.wait(80)
+        ]], { ROOT })
+        h.live([[ _G.PI_ANSWER("get_state", { model = { name = "模型甲" }, thinkingLevel = "high", messageCount = 1 }) ]])
+        h.live([[ _G.PI_ANSWER("get_session_stats", { contextUsage = { percent = 42 } }) ]])
+
+        local wide = h.live([[ return _G.PI_SCREEN("piprompt") ]])
+        check(wide.rows[1]:find("等待输入", 1, true) ~= nil, "全局状态栏下顶栏显示运行状态")
+        check(wide.text:find("模型甲", 1, true) ~= nil, "全局状态栏下输入框显示模型")
+        check(wide.text:find("思考 high", 1, true) ~= nil, "全局状态栏下输入框显示思考级别")
+        check(wide.text:find("上下文 42%", 1, true) ~= nil, "全局状态栏下输入框显示上下文")
+        check(wide.text:find("输入", 1, true) ~= nil, "顶栏仍带输入标签")
+        check(wide.statusline == "", "局部状态栏交回全局，不抢 lualine")
+        check(wide.bottom:find("模型甲", 1, true) == nil, "全局底栏不被面板状态占用")
+        check(wide.bottom:find("─ ● 等待输入", 1, true) == nil, "全局底栏不铺面板边线")
+        check(wide.rows[1]:sub(1, 3) == "─", "顶栏从横线开始")
+        check(vim.fn.strdisplaywidth(wide.rows[1]) == wide.width, "顶栏在界面上铺满窗口")
+
+        -- 焦点离开输入框：状态仍在输入框上
+        h.live([[
+            vim.api.nvim_set_current_win(_G.PI_EDITOR())
+            vim.wait(60)
+            vim.cmd("redraw!")
+        ]])
+        local blurred = h.live([[ return _G.PI_SCREEN("piprompt") ]])
+        check(blurred.text:find("模型甲", 1, true) ~= nil, "切到编辑窗口后输入框仍显示模型")
+        check(blurred.text:find("上下文 42%", 1, true) ~= nil, "切到编辑窗口后仍显示上下文")
+        check(blurred.bottom:find("模型甲", 1, true) == nil, "切焦点后全局底栏仍无面板状态")
+        h.live([[
+            for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+                if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "piprompt" then vim.api.nvim_set_current_win(win) end
+            end
+            vim.wait(60)
+            vim.cmd("redraw!")
+        ]])
+
+        -- 窄窗：状态在自己的列数内换行，不溢出也不被截断
+        h.live([[
+            for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+                if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "piprompt" then
+                    vim.api.nvim_win_set_width(win, 32)
+                end
+            end
+            vim.wait(80)
+            vim.cmd("redraw!")
+        ]])
+        local narrow = h.live([[ return _G.PI_SCREEN("piprompt") ]])
+        check(narrow.width == 32, "窄窗真的只有 32 列")
+        check(narrow.rows[1]:find("等待输入", 1, true) ~= nil, "32 列顶栏显示运行状态")
+        check(narrow.text:find("模型甲", 1, true) ~= nil, "32 列仍显示模型")
+        check(vim.fn.strdisplaywidth(narrow.rows[1]) <= 32, "32 列顶栏不溢出")
+        check(narrow.rows[1]:find("<", 1, true) == nil, "32 列顶栏不被截断")
+        check(narrow.bottom:find("模型甲", 1, true) == nil, "32 列也不把状态推给全局底栏")
+
+        -- 模拟 lualine：全局状态栏文字 + 每次进窗口重写该窗口的局部状态栏
+        h.live([[
+            local api = vim.api
+            vim.o.statusline = "%#PiFake#lualine 全局%*"
+            api.nvim_create_autocmd({ "WinEnter", "BufEnter" }, {
+                callback = function()
+                    local win = api.nvim_get_current_win()
+                    if vim.bo[api.nvim_win_get_buf(win)].filetype == "piprompt" then
+                        vim.wo[win].statusline = "%#PiFake#lualine 面板%*"
+                    end
+                end,
+            })
+            api.nvim_set_current_win(_G.PI_EDITOR())
+            vim.wait(60)
+            for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+                if vim.bo[api.nvim_win_get_buf(win)].filetype == "piprompt" then api.nvim_set_current_win(win) end
+            end
+            vim.wait(60)
+            vim.cmd("redraw!")
+        ]])
+        local covered = h.live([[ return _G.PI_SCREEN("piprompt") ]])
+        check(covered.text:find("模型甲", 1, true) ~= nil, "局部状态栏被改走后输入框仍显示模型")
+        check(covered.bottom:find("lualine", 1, true) ~= nil, "全局底栏仍是用户自己的状态栏")
+        check(covered.bottom:find("─ ●", 1, true) == nil, "全局底栏没有被面板边线接管")
+
+        -- laststatus=0：窗口也不画状态栏，状态同样要留在输入框上
+        h.live([[
+            vim.o.laststatus = 0
+            vim.wait(80)
+            vim.cmd("redraw!")
+        ]])
+        local zero = h.live([[ return _G.PI_SCREEN("piprompt") ]])
+        check(zero.text:find("等待输入", 1, true) ~= nil, "laststatus=0 时顶栏仍显示运行状态")
+        check(zero.text:find("模型甲", 1, true) ~= nil, "laststatus=0 时仍显示模型")
+
+        -- 缺数据：只写 pi 真的给过的字段
+        h.live([[
+            vim.o.laststatus = 3
+            vim.o.statusline = ""
+            for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+                if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "piprompt" then
+                    vim.api.nvim_win_set_width(win, 60)
+                end
+            end
+            vim.wait(80)
+            _G.PI_EVENT({ type = "agent_settled", aborted = false })
+        ]])
+        h.live([[ _G.PI_ANSWER("get_state", { messageCount = 0 }) ]])
+        h.live([[ _G.PI_ANSWER("get_session_stats", { contextUsage = { tokens = vim.NIL, percent = vim.NIL } }) ]])
+        local missing = h.live([[ return _G.PI_SCREEN("piprompt") ]])
+        check(missing.text:find("等待输入", 1, true) ~= nil, "缺数据时仍显示真实运行状态")
+        check(missing.text:find("模型甲", 1, true) == nil, "缺模型时不残留旧模型")
+        check(missing.text:find("思考", 1, true) == nil, "缺思考级别时不写思考")
+        check(missing.text:find("上下文", 1, true) == nil, "缺上下文时不写上下文")
+        check(missing.text:find("·", 1, true) == nil, "没有字段时不留分隔符")
+
+        -- 隐藏重开：状态仍在输入框上
+        h.live([[
+            vim.cmd("PiHide")
+            vim.wait(20)
+            vim.cmd("PiChat")
+            dofile((... .. "/tests/p1/stub.lua")).answer_history(_G.PI_STUB, #_G.PI_STUB.jobs, {})
+            vim.wait(80)
+            vim.cmd("redraw!")
+        ]], { ROOT })
+        local reopened = h.live([[ return _G.PI_SCREEN("piprompt") ]])
+        check(reopened.text:find("等待输入", 1, true) ~= nil, "隐藏重开后顶栏仍有运行状态")
+    end)
+    pcall(harness.stop, h)
+    if not ok then error(err) end
+end
+
 local function run()
     check_config()
     check_groups()
@@ -642,6 +849,7 @@ local function run()
     check_purity()
     check_keys()
     check_real_mouse()
+    check_global_statusline()
 end
 
 local ok, err = xpcall(run, debug.traceback)

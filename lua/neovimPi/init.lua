@@ -34,6 +34,19 @@ local function current()
     return sessions[project()]
 end
 
+--- 取一个项目的会话，首次访问时登记，并接上状态栏刷新。
+---@param root string
+---@return table session
+function M.session_at(root)
+    local session = sessions[root]
+    if session then return session end
+    session = piSession.new(root)
+    -- 状态变化时刷新面板底部状态栏，不改动其他窗口
+    session.on_status = function(updated) panel.update_status(updated) end
+    sessions[root] = session
+    return session
+end
+
 local function submit(session)
     return function(text) piSession.send(session, text) end
 end
@@ -58,11 +71,14 @@ function M.open()
     if vim.fn.executable("pi") ~= 1 then
         return vim.notify("PATH 中找不到 pi", vim.log.levels.ERROR)
     end
-    local root = project()
-    local session = sessions[root] or piSession.new(root)
-    sessions[root] = session
-    -- 状态变化时刷新面板底部状态栏，不改动其他窗口
-    session.on_status = function(current) panel.update_status(current) end
+    return M.open_root(project())
+end
+
+--- 显示指定项目的面板：进程已在运行时只摆窗口，不新建进程。
+---@param root string
+---@return table|nil session
+function M.open_root(root)
+    local session = M.session_at(root)
     hide_others(session)
     local ok, err = pcall(panel.show, session, submit(session), abort(session))
     if not ok then
@@ -70,6 +86,33 @@ function M.open()
         return
     end
     if not session.process then piSession.start(session) end
+    return session
+end
+
+--- 当前标签页里可见的面板项目根；没有可见面板时返回 nil。
+---@return string|nil
+function M.visible_root()
+    local tab = api.nvim_get_current_tabpage()
+    for root, session in pairs(sessions) do
+        local win = panel.visible(session)
+        if win and api.nvim_win_get_tabpage(win) == tab then return root end
+    end
+end
+
+--- :restart 之后的恢复：重建双窗、还原草稿与光标，再把 pi 切回原会话；不发送提示。
+---@param state table restart.lua 采集的状态
+function M.restore(state)
+    if vim.fn.executable("pi") ~= 1 then
+        return vim.notify("PATH 中找不到 pi", vim.log.levels.ERROR)
+    end
+    local session = M.session_at(state.root)
+    if type(state.draft) == "string" then session.draft = state.draft end
+    if type(state.cursor) == "table" then session.cursor = state.cursor end
+    if type(state.width) == "number" then session.width = state.width end
+    M.open_root(state.root)
+    if type(state.session_file) == "string" and state.session_file ~= "" then
+        require("neovimPi.restart").resume_session(session, state.session_file)
+    end
 end
 
 function M.hide()

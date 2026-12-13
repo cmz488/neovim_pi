@@ -279,6 +279,29 @@ function M.format(status, width, extra)
     return (select(2, layout(M.parts(status, extra), width)))
 end
 
+--- 该宽度下还能留下的字段数：与 segments 共用同一份排版规则。
+---@param status table
+---@param width integer|nil 可用列数
+---@param extra { text: string, priority: number }[]|nil 扩展设置的状态
+---@return integer
+function M.field_count(status, width, extra)
+    return #(layout(M.parts(status, extra), width))
+end
+
+--- 标签与状态共用一行时给状态留的列数：标签只在不会挤掉真实字段时并排。
+---@param inside integer 边线之外可用的列数
+---@param label_width integer 标签连同两侧空格的列数
+---@param gap integer 标签与状态之间的分隔列数
+---@param fields fun(limit: integer): integer 给定列数时能留下的字段数
+---@return integer limit 状态可用的列数
+---@return boolean keep_label 是否保留标签
+function M.shared_width(inside, label_width, gap, fields)
+    local total = math.max(0, math.floor(inside))
+    local beside = total - math.max(0, label_width) - math.max(0, gap)
+    if beside > 0 and fields(beside) >= fields(total) then return beside, true end
+    return total, false
+end
+
 --- 状态栏片段：已含图标、空格与分隔符，面板直接拼进状态栏；宽度与 format 一致。
 ---@param status table
 ---@param width integer|nil 可用列数

@@ -32,6 +32,35 @@ local function top_edge(label, group)
     return "%#PiBorder#" .. shape.top_left .. RULE .. "%*%#" .. group .. "#" .. escape(" " .. label .. " ") .. "%*" .. right
 end
 
+--- 一行同时放标签与状态：全局状态栏不会画进窗口时，状态只能写在顶栏里。
+---@param label string|nil 纯文本标签，nil 表示让位给状态
+---@param group string|nil 标签的主题组
+---@param pieces { text: string, group: string }[]
+---@return string
+local function shared_edge(label, group, pieces)
+    local shape = edge()
+    local out = { "%#PiBorder#" .. shape.top_left .. RULE .. "%*" }
+    if label and group then
+        out[#out + 1] = ("%%#%s#%s%%*"):format(group, escape(" " .. label .. " "))
+        out[#out + 1] = "%#PiBorder#" .. RULE .. "%*"
+    end
+    for _, piece in ipairs(pieces) do
+        out[#out + 1] = ("%%#%s#%s%%*"):format(piece.group, escape(piece.text))
+    end
+    out[#out + 1] = "%#PiBorder# %*"
+    if shape.top_right ~= "" then
+        out[#out + 1] = "%=%#PiBorder#" .. shape.top_right .. "%*"
+    end
+    return table.concat(out)
+end
+
+--- 窗口自己的状态栏会不会被画出来：全局状态栏（3）与不画状态栏（0）都不算。
+---@return boolean
+local function own_statusline()
+    local laststatus = vim.o.laststatus
+    return laststatus ~= 0 and laststatus ~= 3
+end
+
 --- 底部边线：状态片段已含图标、空格与分隔符，右侧留一格再接圆角。
 ---@param pieces { text: string, group: string }[]
 ---@return string
@@ -59,7 +88,8 @@ end
 
 --- 把窗口的填充字符换成横线，保留该窗口已有的其它项；只影响这个窗口。
 ---@param win integer
-local function rail_fillchars(win)
+---@param with_status boolean 窗口自己画状态栏时连状态栏一起换
+local function rail_fillchars(win, with_status)
     local order, items = {}, {}
     local function absorb(text)
         for entry in tostring(text or ""):gmatch("[^,]+") do
@@ -72,12 +102,20 @@ local function rail_fillchars(win)
     end
     absorb(vim.o.fillchars)
     absorb(vim.wo[win].fillchars)
+    -- 不再画状态栏时，自己写过的状态栏横线随之收走，顶栏始终要横线补满
+    for _, key in ipairs({ "stl", "stlnc" }) do
+        if not with_status and items[key] == RULE then items[key] = nil end
+    end
     for _, key in ipairs({ "stl", "stlnc", "wbr" }) do
-        if not items[key] then order[#order + 1] = key end
-        items[key] = RULE
+        if with_status or key == "wbr" then
+            if not items[key] then order[#order + 1] = key end
+            items[key] = RULE
+        end
     end
     local pieces = {}
-    for _, key in ipairs(order) do pieces[#pieces + 1] = key .. ":" .. items[key] end
+    for _, key in ipairs(order) do
+        if items[key] then pieces[#pieces + 1] = key .. ":" .. items[key] end
+    end
     vim.wo[win].fillchars = table.concat(pieces, ",")
 end
 
@@ -304,6 +342,7 @@ local function watch_view(session, win)
     if session.view_autocmds then
         pcall(api.nvim_del_autocmd, session.view_autocmds.resize)
         pcall(api.nvim_del_autocmd, session.view_autocmds.prompt)
+        pcall(api.nvim_del_autocmd, session.view_autocmds.option)
         pcall(api.nvim_del_autocmd, session.view_autocmds.closed)
         session.view_autocmds = nil
     end
@@ -322,11 +361,20 @@ local function watch_view(session, win)
             pcall(M.update_status, session)
         end,
     })
+    -- 用户或着色方案改了 laststatus，状态该在顶栏还是底栏要跟着走
+    local option = api.nvim_create_autocmd("OptionSet", {
+        pattern = "laststatus",
+        callback = function()
+            if session.view_win ~= win or not api.nvim_win_is_valid(win) then return end
+            pcall(M.update_status, session)
+        end,
+    })
     local closed = api.nvim_create_autocmd("WinClosed", {
         pattern = tostring(win),
         once = true,
         callback = function()
             pcall(api.nvim_del_autocmd, prompt_resize)
+            pcall(api.nvim_del_autocmd, option)
             if session.view_autocmds then
                 pcall(api.nvim_del_autocmd, session.view_autocmds.resize)
                 session.view_autocmds.resize = nil
@@ -334,10 +382,11 @@ local function watch_view(session, win)
             if session.view_win == win then session.view_win = nil end
         end,
     })
-    session.view_autocmds = { resize = view_resize, prompt = prompt_resize, closed = closed }
+    session.view_autocmds = { resize = view_resize, prompt = prompt_resize, option = option, closed = closed }
 end
 
 --- 输入框的边线与状态栏：风格、主题或宽度变化后重新调用。
+--- 自己的状态栏会画出来时，状态放在底部边线；否则状态与标签一起写进顶栏。
 ---@param session table
 ---@param win integer
 local function decorate_prompt(session, win)
@@ -345,11 +394,26 @@ local function decorate_prompt(session, win)
     local ui = require("neovimPi.ui")
     local icon = config.icon("user")
     local label = icon ~= "" and (icon .. " 输入") or "输入"
-    vim.wo[win].winbar = top_edge(label, "PiPrompt")
-    -- 状态文字只占边线之外剩下的列
-    local width = math.max(6, api.nvim_win_get_width(win) - edge_width())
-    vim.wo[win].statusline = bottom_edge(status.segments(session.status, width, ui.status_parts(session)))
-    rail_fillchars(win)
+    -- 边线之外剩下的列
+    local inside = math.max(6, api.nvim_win_get_width(win) - edge_width())
+    local parts = ui.status_parts(session)
+    if own_statusline() then
+        vim.wo[win].winbar = top_edge(label, "PiPrompt")
+        vim.wo[win].statusline = bottom_edge(status.segments(session.status, inside, parts))
+        rail_fillchars(win, true)
+        return
+    end
+    -- 标签连同两侧空格、标签与状态之间的分隔各占几列
+    local label_width = vim.fn.strdisplaywidth(label) + 2
+    local gap = 1
+    local limit, keep_label = status.shared_width(inside, label_width, gap, function(width)
+        return status.field_count(session.status, width, parts)
+    end)
+    local pieces = status.segments(session.status, limit, parts)
+    vim.wo[win].winbar = shared_edge(keep_label and label or nil, "PiPrompt", pieces)
+    -- 状态栏交回全局：全局状态栏按当前窗口取值，留着就是全屏铺开的一条边线
+    vim.wo[win].statusline = ""
+    rail_fillchars(win, false)
 end
 
 --- 输出区标题：项目名与扩展标题，阅读位置靠右；边线由输入框那条横线承担。
@@ -435,6 +499,7 @@ function M.hide(session)
     if session.view_autocmds then
         pcall(api.nvim_del_autocmd, session.view_autocmds.resize)
         pcall(api.nvim_del_autocmd, session.view_autocmds.prompt)
+        pcall(api.nvim_del_autocmd, session.view_autocmds.option)
         pcall(api.nvim_del_autocmd, session.view_autocmds.closed)
         session.view_autocmds = nil
     end

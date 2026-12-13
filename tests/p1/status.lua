@@ -31,6 +31,17 @@ local function statusline()
     return (vim.trim(vim.wo[win].statusline:gsub("%%=", "")))
 end
 
+--- 输入框顶栏展开后的文字：全局状态栏下状态写在这里。
+---@return string
+local function winbar()
+    local win = prompt_win()
+    if not win then return "" end
+    local ok, evaluated = pcall(api.nvim_eval_statusline, vim.wo[win].winbar,
+        { maxwidth = 400, winid = win, use_winbar = true })
+    if ok and evaluated and evaluated.str then return vim.trim(evaluated.str) end
+    return ""
+end
+
 local function check(condition, message)
     assert(condition, message)
     print("PASS " .. message)
@@ -183,6 +194,63 @@ local function check_segments()
     local last = extra[#extra]
     check(#extra == 3 and last.text:find("扩展状态", 1, true) ~= nil and last.group == "PiMuted",
         "扩展状态跟在状态后面")
+
+    -- 标签与状态共用一行：只有不会挤掉真实字段时才并排
+    local full_bar = { state = "waiting", model = "模型乙", thinking = "high", context = { percent = 30 } }
+    local function fields(limit) return status.field_count(full_bar, limit, {}) end
+    local roomy_limit, roomy_keep = status.shared_width(80, 10, 1, fields)
+    check(roomy_keep and roomy_limit == 69, "够宽时标签与状态并排")
+    check(fields(roomy_limit) == 4 and fields(80) == 4, "并排时字段一个不少")
+    local tight_limit, tight_keep = status.shared_width(51, 10, 1, fields)
+    check(not tight_keep and tight_limit == 51, "标签会挤掉字段时让位")
+    check(fields(tight_limit) > fields(40), "让位后多留下真实字段")
+    local zero_limit, zero_keep = status.shared_width(6, 10, 1, fields)
+    check(not zero_keep and zero_limit == 6, "没有列数给标签时也不算出负值")
+end
+
+-- 全局状态栏（laststatus=3/0）：状态写在输入框顶栏，局部状态栏交回全局
+local function check_global_bar()
+    local job = reset()
+    local win = prompt_win()
+    api.nvim_win_set_width(win, 100)
+    vim.wait(40)
+    answer(job, "get_state", { model = { name = "顶栏模型" }, thinkingLevel = "high", messageCount = 1 })
+    answer(job, "get_session_stats", { contextUsage = { percent = 42 } })
+    local original = vim.o.laststatus
+    vim.o.laststatus = 3
+    vim.wait(60)
+    local bar = winbar()
+    check(bar:find("等待输入", 1, true) ~= nil, "全局状态栏下顶栏写运行状态")
+    check(bar:find("顶栏模型", 1, true) ~= nil, "全局状态栏下顶栏写模型")
+    check(bar:find("思考 high", 1, true) ~= nil, "全局状态栏下顶栏写思考级别")
+    check(bar:find("上下文 42%", 1, true) ~= nil, "全局状态栏下顶栏写上下文")
+    check(bar:find("输入", 1, true) ~= nil, "顶栏仍带输入标签")
+    check(api.nvim_get_option_value("statusline", { scope = "local", win = win }) == "",
+        "全局状态栏下局部状态栏交回全局")
+    check(vim.wo[win].fillchars:find("wbr:─", 1, true) ~= nil, "顶栏仍用横线补满")
+    check(vim.wo[win].fillchars:find("stl:─", 1, true) == nil, "不抢状态栏的填充字符")
+
+    -- 窄窗：状态不溢出，也不捏造
+    api.nvim_win_set_width(win, 32)
+    vim.wait(40)
+    -- 无 UI 的环境不会触发 WinResized，用公开的 setup 刷新已开面板
+    require("neovimPi").setup({})
+    vim.wait(40)
+    local narrow = winbar()
+    check(narrow:find("等待输入", 1, true) ~= nil, "32 列顶栏仍有运行状态")
+    check(vim.fn.strdisplaywidth(narrow) <= 32, "32 列顶栏不溢出")
+
+    -- laststatus=0 同样把状态留在顶栏
+    vim.o.laststatus = 0
+    vim.wait(60)
+    check(winbar():find("等待输入", 1, true) ~= nil, "laststatus=0 时顶栏仍有运行状态")
+
+    -- 回到窗口自己的状态栏：状态回到底线，顶栏只留标签
+    vim.o.laststatus = original
+    vim.wait(60)
+    check(statusline():find("顶栏模型", 1, true) ~= nil, "回到窗口状态栏后状态在底线")
+    check(winbar():find("顶栏模型", 1, true) == nil, "顶栏不再重复状态")
+    check(vim.wo[win].fillchars:find("stl:─", 1, true) ~= nil, "底线恢复横线补满")
 end
 
 -- 运行状态切换：生成中、等待输入、异常退出
@@ -530,6 +598,7 @@ local function run()
     check_initial()
     check_missing()
     check_segments()
+    check_global_bar()
     check_states()
     check_stale_snapshot()
     check_stale_fields()
