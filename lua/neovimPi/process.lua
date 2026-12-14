@@ -127,14 +127,52 @@ function M.end_call(turn, id, name, duration_ms, is_error, result)
 end
 
 --- 追加一段独立思考；空的思考不记录。
+--- 给了 slot 时按 “消息编号 + 第几段思考” 对齐：同一条消息的同一段只占一段，
+--- 流式草稿被终态的权威文本替换；不同消息或不同段即使文本相同也各算一段。
 ---@param turn table
 ---@param text string|nil
-function M.add_thinking(turn, text)
+---@param slot { message: integer, index: integer }|nil
+---@return table|nil block
+function M.add_thinking(turn, text, slot)
     if type(text) ~= "string" or text == "" then return end
-    for _, block in ipairs(turn.thinking) do
-        if block.text == text then return end
+    local key
+    if type(slot) == "table" and slot.message ~= nil and slot.index ~= nil then
+        key = slot.message .. ":" .. slot.index
+        turn.thinking_slots = turn.thinking_slots or {}
+        local known = turn.thinking_slots[key]
+        if known then
+            known.text = text
+            return known
+        end
     end
-    turn.thinking[#turn.thinking + 1] = { text = text, expanded = false, seq = next_seq(turn) }
+    local block = { text = text, expanded = false, seq = next_seq(turn) }
+    turn.thinking[#turn.thinking + 1] = block
+    if key then turn.thinking_slots[key] = block end
+    return block
+end
+
+--- 终态收尾：这条消息里多出来的流式草稿撤掉，段数只算终态实际给出的。
+---@param turn table
+---@param message integer
+---@param count integer 终态里保留的段数
+function M.settle_thinking(turn, message, count)
+    local slots = turn.thinking_slots
+    if not slots then return end
+    local prefix = message .. ":"
+    local dropped = {}
+    for key, block in pairs(slots) do
+        local ordinal = key:sub(1, #prefix) == prefix and tonumber(key:sub(#prefix + 1))
+        if ordinal and ordinal > count then
+            dropped[block] = true
+            slots[key] = nil
+        end
+    end
+    if next(dropped) == nil then return end
+    local kept = {}
+    for _, block in ipairs(turn.thinking) do
+        if not dropped[block] then kept[#kept + 1] = block end
+    end
+    turn.thinking = kept
 end
 
 --- 组的分类计数与失败次数，供组头与摘要复用。

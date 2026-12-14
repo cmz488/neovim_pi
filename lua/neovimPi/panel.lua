@@ -156,6 +156,18 @@ local function window(buf)
     if win > 0 then return win end
 end
 
+--- 缓冲区在整个编辑器里的窗口：面板可能开在别的标签页，按标签页逐个找。
+---@param buf integer|nil
+---@return integer|nil
+local function window_anywhere(buf)
+    if not buf or not api.nvim_buf_is_valid(buf) then return end
+    for _, tab in ipairs(api.nvim_list_tabpages()) do
+        for _, win in ipairs(api.nvim_tabpage_list_wins(tab)) do
+            if api.nvim_win_get_buf(win) == buf then return win end
+        end
+    end
+end
+
 local function configure(win)
     vim.wo[win].number = false
     vim.wo[win].relativenumber = false
@@ -523,7 +535,17 @@ function M.show(session, on_submit, on_abort)
         api.nvim_set_current_win(prompt)
         return
     end
-    if prompt or view then M.hide(session) end
+    -- 面板可能已开在别的标签页：切到那一份，同项目不再开第二份窗口
+    local elsewhere_prompt = window_anywhere(session.prompt)
+    local elsewhere_view = window_anywhere(session.view)
+    if elsewhere_prompt and elsewhere_view then
+        session.open = true
+        session.prompt_win, session.view_win = elsewhere_prompt, elsewhere_view
+        api.nvim_set_current_win(elsewhere_prompt)
+        M.update_status(session)
+        return
+    end
+    if prompt or view or elsewhere_prompt or elsewhere_view then M.hide(session) end
     session.open = true
     session.origin = api.nvim_get_current_win()
     local recreate = not session.view or not api.nvim_buf_is_loaded(session.view)
@@ -549,8 +571,15 @@ function M.visible(session)
     return window(session.view) or window(session.prompt)
 end
 
+--- 面板在整个编辑器里可见时返回窗口：:PiHide、:PiToggle 与切项目都按它判断。
+---@param session table
+---@return integer|nil
+function M.visible_anywhere(session)
+    return window_anywhere(session.view) or window_anywhere(session.prompt)
+end
+
 local function close_window(win)
-    if #api.nvim_tabpage_list_wins(0) == 1 then
+    if #api.nvim_tabpage_list_wins(api.nvim_win_get_tabpage(win)) == 1 then
         api.nvim_win_set_buf(win, api.nvim_create_buf(true, false))
         return
     end
@@ -572,7 +601,8 @@ function M.hide(session)
     end
     session.view_win = nil
     session.open = false
-    local view, prompt = window(session.view), window(session.prompt)
+    -- 面板可能在别的标签页：那里也要收起，宽度从那里的输出区取
+    local view, prompt = window_anywhere(session.view), window_anywhere(session.prompt)
     if view then session.width = api.nvim_win_get_width(view) end
     for _, win in pairs({ prompt, view }) do
         if win then close_window(win) end

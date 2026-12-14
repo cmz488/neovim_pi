@@ -6,48 +6,180 @@ local config = require("neovimPi.config")
 
 local M = {}
 
--- Neovim 的 Lua 没有全局 utf8 库，逐字节解码码点
-local function codes(text)
-    local index = 1
-    return function()
-        if index > #text then return nil end
-        local byte = text:byte(index)
-        local size, code = 1, byte
-        if byte >= 0xF0 then size, code = 4, byte - 0xF0
-        elseif byte >= 0xE0 then size, code = 3, byte - 0xE0
-        elseif byte >= 0xC0 then size, code = 2, byte - 0xC0 end
-        for offset = 1, size - 1 do
-            local next_byte = text:byte(index + offset)
-            if not next_byte then break end
-            code = code * 64 + (next_byte - 0x80)
-        end
-        local char = text:sub(index, index + size - 1)
-        index = index + size
-        return code, char
+--- 解码一个码点：返回码点、字符与下一个字节位；末尾返回 nil。
+---@param text string
+---@param index integer
+---@return integer|nil code
+---@return string|nil char
+local function decode(text, index)
+    local byte = text:byte(index)
+    if not byte then return nil end
+    local size, code = 1, byte
+    if byte >= 0xF0 then size, code = 4, byte - 0xF0
+    elseif byte >= 0xE0 then size, code = 3, byte - 0xE0
+    elseif byte >= 0xC0 then size, code = 2, byte - 0xC0 end
+    local char = text:sub(index, index + size - 1)
+    for offset = 1, #char - 1 do
+        code = code * 64 + (char:byte(offset + 1) - 0x80)
     end
+    return code, char
 end
 
---- 可见宽度：CJK 与全角按两列算，组合符与零宽字符不占列。
+-- 不占列的组合符：并入前一簇，不单独算宽度
+local function combining(code)
+    return (code >= 0x0300 and code <= 0x036F) or (code >= 0x0483 and code <= 0x0489)
+        or (code >= 0x20D0 and code <= 0x20FF)
+end
+
+-- 区域指示符：成对表示一面旗帜
+local function regional(code)
+    return code >= 0x1F1E6 and code <= 0x1F1FF
+end
+
+-- 与前一簇相连的修饰：变体选择符、肤色修饰与标签字符
+local function modifier(code)
+    return (code >= 0xFE00 and code <= 0xFE0F) or (code >= 0x1F3FB and code <= 0x1F3FF)
+        or (code >= 0xE0020 and code <= 0xE007F)
+end
+
+--- 取一个显示单元：基字符连同其组合符、修饰与 ZWJ 连接的下一个字符。
 ---@param text string
+---@param index integer 起始字节位
+---@return integer stop 下一个簇的起始字节位
+---@return boolean special 含修饰、ZWJ 或旗帜对时为真，宽度交给 Neovim 定
+local function cluster_end(text, index)
+    local code, char = decode(text, index)
+    if not code then return index + 1, false end
+    local at, special, previous, after_zwj = index + #char, false, code, false
+    while at <= #text do
+        local next_code, next_char = decode(text, at)
+        if not next_code then break end
+        local join = after_zwj or next_code == 0x200D or combining(next_code) or modifier(next_code)
+            or (regional(next_code) and regional(previous))
+        if not join then break end
+        if after_zwj or modifier(next_code) or regional(next_code) then special = true end
+        after_zwj = next_code == 0x200D
+        previous = next_code
+        at = at + #next_char
+    end
+    return math.max(at, index + 1), special
+end
+
+-- 单码点宽度缓存：符号与表情区段首见时问一次 Neovim，之后走查表
+local char_cells_cache = {}
+
+--- 制表位：优先用调用方给的 tabstop（输出缓冲区），否则取当前缓冲区的值，取不到按 8。
+---@param options table|nil
 ---@return integer
-function M.width(text)
-    local total = 0
-    for code in codes(text or "") do total = total + latex.char_width(code) end
+local function tab_step(options)
+    local given = options and tonumber(options.tabstop)
+    if given and given > 0 then return math.floor(given) end
+    local ok, value = pcall(function() return tonumber(vim.bo.tabstop) end)
+    if ok and value and value > 0 then return math.floor(value) end
+    return 8
+end
+
+--- 单个码点的可见宽度：普通文字按估算表，符号与表情区段用 Neovim 的实际显示宽度。
+---@param code integer
+---@param char string
+---@return integer
+local function char_cells(code, char)
+    local known = char_cells_cache[code]
+    if known then return known end
+    local width = latex.char_width(code)
+    -- 符号与表情区段的实际宽度由 Neovim 定（含默认表情型字符），首见时问一次并缓存
+    if code >= 0x1F000 or (code >= 0x2000 and code <= 0x2BFF) or (code >= 0x3000 and code <= 0x303F) then
+        width = vim.fn.strdisplaywidth(char)
+    end
+    char_cells_cache[code] = width
+    return width
+end
+
+--- 一个簇的可见宽度：普通文字走本地码点宽度，表情簇问 Neovim 的显示宽度。
+local function cluster_width(text, from, stop, special)
+    if special then return vim.fn.strdisplaywidth(text:sub(from, stop - 1)) end
+    local total, at = 0, from
+    while at < stop do
+        local code, char = decode(text, at)
+        if not code then break end
+        total = total + char_cells(code, char)
+        at = at + #char
+    end
     return total
 end
 
---- 按宽度裁剪一行；只用于装饰线，正文不改写。
+--- 把制表符展开成对齐到制表位的空格。
+--- 展开在排版前完成，后面的宽度、折行与高亮字节坐标都按同一份文本算。
+---@param text string|nil
+---@param start? integer 每行行首的起始显示列（例如引用与列表前缀占掉的列）
+---@param options? table { tabstop }
+---@return string
+function M.expand_tabs(text, start, options)
+    local body = text or ""
+    if not body:find("\t", 1, true) then return body end
+    local step, origin = tab_step(options), start or 0
+    local out, column, at = {}, origin, 1
+    while at <= #body do
+        local byte = body:byte(at)
+        if byte == 9 then
+            local spaces = step - (column % step)
+            out[#out + 1] = string.rep(" ", spaces)
+            column = column + spaces
+            at = at + 1
+        elseif byte == 10 then
+            out[#out + 1] = "\n"
+            column = origin
+            at = at + 1
+        else
+            local stop, special = cluster_end(body, at)
+            out[#out + 1] = body:sub(at, stop - 1)
+            column = column + cluster_width(body, at, stop, special)
+            at = stop
+        end
+    end
+    return table.concat(out)
+end
+
+--- 可见宽度：CJK 与全角按两列算，组合符与零宽字符不占列，制表符补到下一个制表位。
+--- 表情的 ZWJ 连接、肤色修饰、变体选择符与旗帜成对按一个显示单元计。
+---@param text string
+---@param start? integer 起始显示列，制表符与它对齐
+---@param options? table { tabstop }
+---@return integer 从起始列起占用的列数
+function M.width(text, start, options)
+    local body = text or ""
+    local step, origin = tab_step(options), start or 0
+    local column, at = origin, 1
+    while at <= #body do
+        local byte = body:byte(at)
+        if byte == 9 then
+            column = column + step - (column % step)
+            at = at + 1
+        else
+            local stop, special = cluster_end(body, at)
+            column = column + cluster_width(body, at, stop, special)
+            at = stop
+        end
+    end
+    return column - origin
+end
+
+--- 按显示宽度裁剪一行；只用于装饰线，正文不改写。
 ---@param text string
 ---@param width? integer
 ---@return string
 function M.clip(text, width)
     local limit = math.max(0, width or 0)
-    local used, out = 0, {}
-    for _, char in codes(text) do
-        local size = M.width(char)
+    local used, out, at = 0, {}, 1
+    local body = text or ""
+    while at <= #body do
+        local stop, special = cluster_end(body, at)
+        local cluster = body:sub(at, stop - 1)
+        local size = cluster_width(body, at, stop, special)
         if used + size > limit then break end
-        out[#out + 1] = char
+        out[#out + 1] = cluster
         used = used + size
+        at = stop
     end
     return table.concat(out)
 end
@@ -68,12 +200,11 @@ function M.wrap(text, width)
         local piece_width = M.width(piece)
         if used > 0 and used + piece_width > limit then flush() end
         if piece_width > limit and piece:match("^%s*$") == nil then
-            -- 超长片段逐字切开，保证每行不超宽
-            for _, char in codes(piece) do
-                local one_width = M.width(char)
-                if used + one_width > limit then flush() end
-                current[#current + 1] = char
-                used = used + one_width
+            -- 超长片段逐簇切开，保证每行不超宽且不拆散表情
+            for _, cluster in ipairs(M.clusters(piece)) do
+                if used + cluster.width > limit then flush() end
+                current[#current + 1] = cluster.text
+                used = used + cluster.width
             end
         else
             current[#current + 1] = piece
@@ -84,7 +215,7 @@ function M.wrap(text, width)
     return lines
 end
 
---- 切成可折行的片段：空格与 CJK 字符各自独立，英文单词保持完整。
+--- 切成可折行的片段：空格与 CJK 字符各自独立，英文单词保持完整，表情整簇不拆。
 ---@param text string
 ---@return string[]
 function M.split_words(text)
@@ -95,17 +226,36 @@ function M.split_words(text)
             buffer = {}
         end
     end
-    for _, char in codes(text) do
-        local wide = M.width(char) == 2
-        if char == " " or wide then
+    local body = text or ""
+    local at = 1
+    while at <= #body do
+        local stop, special = cluster_end(body, at)
+        local cluster = body:sub(at, stop - 1)
+        if cluster == " " or cluster_width(body, at, stop, special) >= 2 then
             flush()
-            pieces[#pieces + 1] = char
+            pieces[#pieces + 1] = cluster
         else
-            buffer[#buffer + 1] = char
+            buffer[#buffer + 1] = cluster
         end
+        at = stop
     end
     flush()
     return pieces
+end
+
+--- 把一个显示单元一个显示单元地取出来，附带各自的可见宽度。
+---@param text string
+---@return table[] { text, width }
+function M.clusters(text)
+    local list = {}
+    local body = text or ""
+    local at = 1
+    while at <= #body do
+        local stop, special = cluster_end(body, at)
+        list[#list + 1] = { text = body:sub(at, stop - 1), width = cluster_width(body, at, stop, special) }
+        at = stop
+    end
+    return list
 end
 
 --- 渲染一段数学：失败或不受支持时返回 nil，由调用方保留原文。
@@ -186,11 +336,31 @@ local function emit_text(state, text)
     if text == "" then return end
     state.parts[#state.parts + 1] = text
     state.length = state.length + #text
+    if state.column then state.column = state.column + M.width(text) end
+end
+
+--- 写入不含样式的文本：带制表符时按当前显示列展开成空格，字节长度跟着变化。
+local function emit_plain(state, text)
+    if not state.column or not text:find("\t", 1, true) then
+        emit_text(state, text)
+        return
+    end
+    local step, at = state.tabstop, 1
+    while at <= #text do
+        local tab = text:find("\t", at, true)
+        if not tab then
+            emit_text(state, text:sub(at))
+            return
+        end
+        emit_text(state, text:sub(at, tab - 1))
+        emit_text(state, string.rep(" ", step - (state.column % step)))
+        at = tab + 1
+    end
 end
 
 local function emit_styled(state, text, group)
     local from = state.length
-    emit_text(state, text)
+    emit_plain(state, text)
     if group and state.length > from then
         state.marks[#state.marks + 1] = { col = from, end_col = state.length, group = group }
     end
@@ -272,10 +442,13 @@ scan_inline = function(text, state, depth)
     local index, length = 1, #text
     while index <= length do
         local char = text:sub(index, index)
-        if char:find(INLINE_START) == nil then
+        if char == "\t" then
+            emit_plain(state, char)
+            index = index + 1
+        elseif char:find(INLINE_START) == nil then
             local stop = text:find(INLINE_START, index + 1)
             local chunk = text:sub(index, (stop or length + 1) - 1)
-            emit_text(state, chunk)
+            emit_plain(state, chunk)
             index = index + #chunk
         else
             local next_index = try_inline_token(text, index, state, depth)
@@ -296,14 +469,21 @@ end
 ---@param options? table 渲染选项，renderLatex 为 false 时保留公式原文
 ---@return string plain
 ---@return table[] marks
-function M.inline(text, base, options)
+---@param start? integer 本段文本行首的显示列（例如引用、列表前缀占掉的列）
+function M.inline(text, base, options, start)
+    local body = text or ""
     local state = {
         parts = {},
         length = 0,
         marks = {},
         render_latex = not options or options.renderLatex ~= false,
     }
-    scan_inline(text or "", state, 0)
+    -- 只在有制表符时跟踪显示列：展开成空格后，后续样式字节坐标仍按同一份文本算
+    if body:find("\t", 1, true) then
+        state.column = start or base or 0
+        state.tabstop = tab_step(options)
+    end
+    scan_inline(body, state, 0)
     local shift = base or 0
     local marks = {}
     for _, mark in ipairs(state.marks) do
@@ -541,15 +721,26 @@ local function widest_line(entries)
     return widest
 end
 
+-- 表格分隔符：常规在两列之间留单列竖线；压紧后不留空格，给内容腾出列
+local SEPARATOR = {
+    normal = { gap = " │ ", cells = 3, rule = "─┼─" },
+    compact = { gap = "│", cells = 1, rule = "┼" },
+}
+-- 每列下限：常规 3 列沿用原样，压紧后至少要放下两个全角字才算可读
+local NORMAL_MIN = 3
+local COMPACT_MIN = 4
+
 --- 渲染每格并按渲染后的可见宽度量列，源码宽度不参与。
 ---@param rows string[][]
 ---@param columns integer
 ---@param options? table
+---@param floor? integer 每列的最小宽度
 ---@return table[][] laid_out 每行每格的折行结果
 ---@return integer[] widths
-local function layout_cells(rows, columns, options)
+local function layout_cells(rows, columns, options, floor)
+    local lowest = floor or NORMAL_MIN
     local cells, widths = {}, {}
-    for index = 1, columns do widths[index] = 3 end
+    for index = 1, columns do widths[index] = lowest end
     for row_index, row in ipairs(rows) do
         cells[row_index] = {}
         for index = 1, columns do
@@ -562,18 +753,27 @@ local function layout_cells(rows, columns, options)
     return cells, widths
 end
 
---- 总宽超限时从最宽的列开始收，每列至少 3 列。
+--- 一组列宽加分隔符占用的总列数。
+local function total_width(widths, separator)
+    local total = (#widths - 1) * separator.cells
+    for index = 1, #widths do total = total + widths[index] end
+    return total
+end
+
+--- 总宽超限时从最宽的列开始收，收到下限为止。
 ---@param widths integer[]
 ---@param width integer
-local function shrink_widths(widths, width)
-    local total = (#widths - 1) * 3
-    for index = 1, #widths do total = total + widths[index] end
+---@param separator table
+---@param floor? integer
+local function shrink_widths(widths, width, separator, floor)
+    local lowest = floor or NORMAL_MIN
+    local total = total_width(widths, separator)
     while total > width do
         local widest, at = 0, 1
         for index = 1, #widths do
             if widths[index] > widest then widest, at = widths[index], index end
         end
-        if widest <= 3 then break end
+        if widest <= lowest then break end
         widths[at] = widest - 1
         total = total - 1
     end
@@ -593,9 +793,10 @@ end
 ---@param folded table[][] 每格的折行结果
 ---@param widths integer[]
 ---@param offset integer 本行取每格的第几条
+---@param separator table
 ---@return string line
 ---@return integer[] lead
-local function build_row_line(folded, widths, offset)
+local function build_row_line(folded, widths, offset, separator)
     local parts, lead, at = {}, {}, 0
     for index = 1, #widths do
         local entry = folded[index][offset]
@@ -603,10 +804,10 @@ local function build_row_line(folded, widths, offset)
         if index < #widths then text = pad_cell(text, widths[index]) end
         parts[index] = text
         lead[index] = at
-        at = at + #text + #" │ "
+        at = at + #text + #separator.gap
     end
     -- 末列为空续行时连接符会留下行尾空格，裁掉才算干净的表格行
-    local line = table.concat(parts, " │ ")
+    local line = table.concat(parts, separator.gap)
     if parts[#parts]:match("^ *$") then line = (line:gsub(" +$", "")) end
     return line, lead
 end
@@ -634,14 +835,14 @@ end
 ---@param widths integer[]
 ---@param lines string[]
 ---@param marks table[]
-local function append_table_row(laid_out, widths, lines, marks)
+local function append_table_row(laid_out, widths, lines, marks, separator)
     local folded, height = {}, 1
     for index = 1, #widths do
         folded[index] = wrap_cell(laid_out[index] or {}, widths[index])
         height = math.max(height, #folded[index])
     end
     for offset = 1, height do
-        local line, lead = build_row_line(folded, widths, offset)
+        local line, lead = build_row_line(folded, widths, offset, separator)
         lines[#lines + 1] = line
         marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, group = "PiMarkdownTable" }
         for _, mark in ipairs(row_marks_of(folded, lead, offset)) do
@@ -656,14 +857,78 @@ end
 ---@param widths integer[]
 ---@param lines string[]
 ---@param marks table[]
-local function append_table_rule(widths, lines, marks)
+local function append_table_rule(widths, lines, marks, separator)
     local rule = {}
     for index = 1, #widths do rule[index] = string.rep("─", widths[index]) end
-    lines[#lines + 1] = table.concat(rule, "─┼─")
+    lines[#lines + 1] = table.concat(rule, separator.rule)
     marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #lines[#lines], group = "PiMarkdownTableBorder" }
 end
 
+--- 按给定列宽与分隔符拼出整张表。
+---@param cells table[][] 每行每格的折行结果
+---@param widths integer[]
+---@param separator table
+---@return string[] lines
+---@return table[] marks
+local function build_table(cells, widths, separator)
+    local lines, marks = {}, {}
+    for row_index = 1, #cells do
+        append_table_row(cells[row_index], widths, lines, marks, separator)
+        if row_index == 1 then append_table_rule(widths, lines, marks, separator) end
+    end
+    return lines, marks
+end
+
+--- 表头每个单元格渲染后的文字，纵向排版时当字段名用。
+---@param fold table[][] 表头各格的渲染结果
+---@return string[]
+local function header_keys(fold)
+    local keys = {}
+    for column, entries in ipairs(fold or {}) do
+        local parts = {}
+        for _, entry in ipairs(entries) do parts[#parts + 1] = entry.text end
+        keys[column] = table.concat(parts, " ")
+    end
+    return keys
+end
+
+--- 连单列竖线都放不下时的可读降级：一行一个字段，键取表头，值保留渲染后的样式。
+---@param cells table[][]
+---@param width integer
+---@return string[] lines
+---@return table[] marks
+local function render_stacked(cells, width)
+    local keys = header_keys(cells[1])
+    local lines, marks = {}, {}
+    for row_index = 2, #cells do
+        if row_index > 2 then lines[#lines + 1] = "" end
+        for column = 1, #keys do
+            local key = M.clip(keys[column] or "", math.max(2, math.floor(width / 2)))
+            local head = key ~= "" and (key .. ": ") or ""
+            local lead = M.width(head)
+            local budget = math.max(1, width - lead)
+            local folded = wrap_cell(cells[row_index][column] or {}, budget)
+            if #folded == 0 then folded = { { text = "", marks = {} } } end
+            for offset, entry in ipairs(folded) do
+                local prefix = offset == 1 and head or string.rep(" ", lead)
+                local line = prefix .. entry.text
+                local row = #lines
+                lines[#lines + 1] = line
+                marks[#marks + 1] = { row = row, col = 0, end_col = #prefix, group = "PiMarkdownTableBorder" }
+                marks[#marks + 1] = { row = row, col = #prefix, end_col = #line, group = "PiMarkdownTable" }
+                for _, mark in ipairs(entry.marks) do
+                    marks[#marks + 1] = {
+                        row = row, col = #prefix + mark.col, end_col = #prefix + mark.end_col, group = mark.group,
+                    }
+                end
+            end
+        end
+    end
+    return lines, marks
+end
+
 --- 渲染表格：单元格走行内解析，列宽按渲染后的可见宽度分配。
+--- 常规分隔符放不下时先压紧，仍放不下才按行纵向排版，任何一步都不输出超宽行。
 ---@param rows string[][]
 ---@param width integer
 ---@param options? table 渲染选项，renderLatex 为 false 时单元格保留公式原文
@@ -673,28 +938,42 @@ local function render_table(rows, width, options)
     local columns = 0
     for _, row in ipairs(rows) do columns = math.max(columns, #row) end
     if columns == 0 then return {}, {} end
-    local cells, widths = layout_cells(rows, columns, options)
-    shrink_widths(widths, width)
-    local lines, marks = {}, {}
-    for row_index = 1, #rows do
-        append_table_row(cells[row_index], widths, lines, marks)
-        if row_index == 1 then append_table_rule(widths, lines, marks) end
+    local cells, natural = layout_cells(rows, columns, options, NORMAL_MIN)
+    local widths = vim.deepcopy(natural)
+    shrink_widths(widths, width, SEPARATOR.normal, NORMAL_MIN)
+    local fits_normal = total_width(widths, SEPARATOR.normal) <= width
+    -- 某列被压到放不下两个全角字时，常规分隔符等于吃掉内容列，先换压紧分隔符
+    local cramped = false
+    for index, value in ipairs(widths) do
+        if value < COMPACT_MIN and natural[index] > value then cramped = true end
     end
-    return lines, marks
+    if fits_normal and not cramped then
+        return build_table(cells, widths, SEPARATOR.normal)
+    end
+    local tight_cells, tight = layout_cells(rows, columns, options, COMPACT_MIN)
+    shrink_widths(tight, width, SEPARATOR.compact, COMPACT_MIN)
+    if total_width(tight, SEPARATOR.compact) <= width then
+        return build_table(tight_cells, tight, SEPARATOR.compact)
+    end
+    if fits_normal then return build_table(cells, widths, SEPARATOR.normal) end
+    return render_stacked(cells, width)
 end
 
 --- 渲染 Markdown。
 ---@param text string
 ---@param width? integer 可用列数
+---@param runtime? table 渲染期取值（tabstop），与配置合并
 ---@return table { lines = string[], marks = table[], open = boolean }
-function M.render(text, width)
+function M.render(text, width, runtime)
     local limit = math.max(10, width or 80)
+    ---@type table
     local options = config.get()
+    if type(runtime) == "table" and runtime.tabstop then options.tabstop = runtime.tabstop end
     local lines, marks = {}, {}
     local source = vim.split(text or "", "\n", { plain = true })
     local index, open = 1, false
-    local function inline(text)
-        return M.inline(text, 0, options)
+    local function inline(text, start)
+        return M.inline(text, 0, options, start)
     end
     -- 写入一行：整行样式覆盖整行，行内片段裁到本行字节范围内
     local function emit_line(text, groups, row_marks)
@@ -804,7 +1083,7 @@ function M.render(text, width)
                     index = index + 1
                     break
                 end
-                body[#body + 1] = current
+                body[#body + 1] = M.expand_tabs(current, 0, options)
                 index = index + 1
             end
             if not closed then
@@ -828,7 +1107,7 @@ function M.render(text, width)
             emit_inline("", "", plain, { "PiMarkdownHeading" .. level }, inline_marks)
             index = index + 1
         elseif line:match("^%s*>") then
-            local plain, inline_marks = inline((line:gsub("^%s*>%s?", "")))
+            local plain, inline_marks = inline((line:gsub("^%s*>%s?", "")), M.width("│ "))
             emit_inline("│ ", "│ ", plain, { "PiMarkdownQuote" }, inline_marks)
             index = index + 1
         elseif line:match("^%s*[-%*_][%s%-%*_]*$") and line:match("%-%-%-") then
@@ -859,7 +1138,7 @@ function M.render(text, width)
                 local number, at = line:match("^%s*(%d+[%.%)])%s+()")
                 bullet, rest = (number or "• ") .. " ", line:sub(at)
             end
-            local plain, inline_marks = inline(vim.trim(rest))
+            local plain, inline_marks = inline(vim.trim(rest), M.width(bullet))
             emit_inline(bullet, string.rep(" ", M.width(bullet)), plain, nil, inline_marks)
             index = index + 1
         elseif vim.trim(line) == "" then
@@ -877,10 +1156,13 @@ end
 --- 渲染不可用时的降级：保留原文行，只去掉围栏标记。
 ---@param text string
 ---@return table { lines = string[], marks = table[], open = boolean }
-function M.plain(text)
+---@param options? table { tabstop }
+function M.plain(text, options)
     local lines = {}
     for _, line in ipairs(vim.split(text or "", "\n", { plain = true })) do
-        if not line:match("^%s*```") and not line:match("^%s*~~~") then lines[#lines + 1] = line end
+        if not line:match("^%s*```") and not line:match("^%s*~~~") then
+            lines[#lines + 1] = M.expand_tabs(line, 0, options)
+        end
     end
     return { lines = lines, marks = {}, open = false }
 end

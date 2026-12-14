@@ -265,20 +265,25 @@ end
 ---@param entry table
 ---@param width integer
 ---@param prefix string|nil 每行行首的类型标记，折行时参与宽度计算
+---@param runtime table|nil 渲染期取值（tabstop），取自输出缓冲区
 ---@return string[] lines
 ---@return table[] marks
-function M.rows(entry, width, prefix)
-    local renderer = markdown.plain
-    if entry.kind == "assistant" then renderer = markdown.render end
+function M.rows(entry, width, prefix, runtime)
     local limit, folder = width, false
     -- 竖边占掉的列不给正文，按剩余宽度排版，长行才压不到竖边
     if type(width) == "number" and M.rails(entry, width) then
         limit = width - RAIL_CELLS
         folder = true
     end
-    local ok, result = pcall(renderer, entry.text or "", limit)
+    -- 助手回复走 Markdown，其余保留原文；两者都带上渲染期取值（制表位）
+    local ok, result
+    if entry.kind == "assistant" then
+        ok, result = pcall(markdown.render, entry.text or "", limit, runtime)
+    else
+        ok, result = pcall(markdown.plain, entry.text or "", runtime)
+    end
     if not ok or type(result) ~= "table" or type(result.lines) ~= "table" then
-        result = markdown.plain(entry.text or "") -- 渲染不可用时降级成可读正文
+        result = markdown.plain(entry.text or "", runtime) -- 渲染不可用时降级成可读正文
     end
     entry.open = result.open
     local lines, marks = prefix_rows(result.lines, result.marks, prefix)

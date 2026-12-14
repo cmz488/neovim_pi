@@ -457,6 +457,42 @@ local function check_branch()
     check(count_of(text, "主线问题") == 1, "回溯经过非消息节点仍连续")
 end
 
+-- 过程摘要里的思考段数；没有摘要时为 0
+local function segments()
+    local found = output():match("思考 (%d+) 段")
+    return found and tonumber(found) or 0
+end
+
+--- 展开输出区里第一行过程摘要所在的那一轮
+local function expand_turn()
+    local win = output_win()
+    local buf = output_buf()
+    for index, line in ipairs(api.nvim_buf_get_lines(buf, 0, -1, false)) do
+        if line:find("过程 ·") then
+            api.nvim_set_current_win(win)
+            api.nvim_win_set_cursor(win, { index, 0 })
+            api.nvim_feedkeys(api.nvim_replace_termcodes("<CR>", true, false, true), "xt", false)
+            vim.wait(40)
+            return
+        end
+    end
+end
+
+--- 用终态消息收尾：blocks 是这条消息的完整内容
+local function assistant_of(timestamp, blocks, stop)
+    return record({
+        type = "message_end",
+        message = { role = "assistant", timestamp = timestamp, content = blocks, stopReason = stop or "stop" },
+    })
+end
+
+local function thinking_end(index, text)
+    return record({
+        type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", contentIndex = index, content = text },
+    })
+end
+
 local function start_of(timestamp)
     return record({
         type = "message_start",
@@ -476,6 +512,170 @@ local function end_of(timestamp, text)
         type = "message_end",
         message = { role = "assistant", timestamp = timestamp, content = { text_block(text) }, stopReason = "stop" },
     })
+end
+
+-- 思考分段：一条消息的每个块各算一段，只有同一条消息的同一块才合并重放
+local function check_thinking_segments()
+    -- 历史重放：同一消息两块同文，另一条消息再来一块同文
+    local job = reset()
+    respond(job, {
+        user("历史里的同文思考"),
+        assistant({ thinking_block("先看配置"), thinking_block("先看配置"), tool_block("read") }),
+        tool_result("read", "读到的内容"),
+        assistant({ thinking_block("先看配置"), text_block("历史正文") }),
+    })
+    check(segments() == 3, ("历史重放里同文思考按块计：%d 段"):format(segments()))
+
+    -- 流式两块同文，终态两块：流式草稿与终态按块序号对齐，不按文本合并
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(700))
+    stub.stdout(S, job, thinking_end(0, "先看配置"))
+    stub.stdout(S, job, thinking_end(1, "先看配置"))
+    stub.stdout(S, job, assistant_of(700, {
+        thinking_block("先看配置"), thinking_block("先看配置"), text_block("正文"),
+    }))
+    check(segments() == 2, ("同一消息两块同文各算一段：%d 段"):format(segments()))
+
+    -- 一块：流式的 thinking_end 与终态消息里的同名块只算一段
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(800))
+    stub.stdout(S, job, thinking_end(0, "只此一段"))
+    stub.stdout(S, job, assistant_of(800, { thinking_block("只此一段"), text_block("正文") }))
+    check(segments() == 1, ("流式与终态同一块只算一段：%d 段"):format(segments()))
+
+    -- 终态文本与流式不同：仍是同一块，以终态为准
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(850))
+    stub.stdout(S, job, thinking_end(0, "流式"))
+    stub.stdout(S, job, assistant_of(850, { thinking_block("终态文本四个字"), text_block("正文") }))
+    check(segments() == 1, ("终态替换流式同一块：%d 段"):format(segments()))
+    expand_turn()
+    check(output():find("思考 1 · 7 字", 1, true) ~= nil, "同一块以终态文本为准：" .. output())
+
+    -- 没有 contentIndex 时按到达顺序对齐，终态不重复计数
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(900))
+    stub.stdout(S, job, record({
+        type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", content = "无索引回退" },
+    }))
+    stub.stdout(S, job, assistant_of(900, { thinking_block("无索引回退"), text_block("正文") }))
+    check(segments() == 1, ("无 contentIndex 时终态不重复计数：%d 段"):format(segments()))
+
+    -- 没有 contentIndex，且终态正文排在思考之前：仍按段对齐，不按正文位置
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(910))
+    stub.stdout(S, job, record({
+        type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", content = "正文在前的思考" },
+    }))
+    stub.stdout(S, job, assistant_of(910, { text_block("正文在前"), thinking_block("正文在前的思考") }))
+    check(segments() == 1, ("无索引且正文在前只算一段：%d 段"):format(segments()))
+
+    -- 多段同文且终态正文在前：两块都要留
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(920))
+    stub.stdout(S, job, record({
+        type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", content = "同文两段" },
+    }))
+    stub.stdout(S, job, record({
+        type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", content = "同文两段" },
+    }))
+    stub.stdout(S, job, assistant_of(920, {
+        text_block("正文在前"), thinking_block("同文两段"), thinking_block("同文两段"),
+    }))
+    check(segments() == 2, ("无索引多段同文各算一段：%d 段"):format(segments()))
+
+    -- 多段不同文且终态正文在前：段数按终态，不因正文位置错位
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(930))
+    stub.stdout(S, job, thinking_end(0, "第一段"))
+    stub.stdout(S, job, record({
+        type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", content = "第二段" },
+    }))
+    stub.stdout(S, job, assistant_of(930, {
+        text_block("正文在前"), thinking_block("第一段"), thinking_block("第二段"),
+    }))
+    check(segments() == 2, ("部分有索引且正文在前仍按段对齐：%d 段"):format(segments()))
+    expand_turn()
+    local expanded = output()
+    check(expanded:find("思考 1 · 3 字", 1, true) ~= nil and expanded:find("思考 2 · 3 字", 1, true) ~= nil,
+        "两段文本都以终态为准：" .. expanded)
+
+    -- 同一消息里交错到达的两段：一段收尾不清掉另一段的草稿
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(940))
+    stub.stdout(S, job, record({ type = "message_update",
+        assistantMessageEvent = { type = "thinking_start", contentIndex = 0 } }))
+    stub.stdout(S, job, record({ type = "message_update",
+        assistantMessageEvent = { type = "thinking_start", contentIndex = 1 } }))
+    stub.stdout(S, job, record({ type = "message_update",
+        assistantMessageEvent = { type = "thinking_delta", contentIndex = 0, delta = "先到的一段" } }))
+    stub.stdout(S, job, record({ type = "message_update",
+        assistantMessageEvent = { type = "thinking_delta", contentIndex = 1, delta = "后到的一段" } }))
+    stub.stdout(S, job, record({ type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", contentIndex = 0 } }))
+    stub.stdout(S, job, record({ type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", contentIndex = 1 } }))
+    check(segments() == 2, ("交错增量两段都在：%d 段"):format(segments()))
+    expand_turn()
+    local crossed = output()
+    check(crossed:find("思考 1 · 5 字", 1, true) ~= nil and crossed:find("思考 2 · 5 字", 1, true) ~= nil,
+        "交错到达的两段草稿各自保留：" .. crossed)
+
+    -- 重投：同一个 thinking_end 投递两次，段号不重复推进
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(960))
+    stub.stdout(S, job, thinking_end(0, "只投一次"))
+    stub.stdout(S, job, thinking_end(0, "只投一次"))
+    check(segments() == 1, ("同一 thinking_end 重投只算一段：%d 段"):format(segments()))
+    stub.stdout(S, job, assistant_of(960, {
+        text_block("正文在前"), thinking_block("只投一次"), thinking_block("另一段"),
+    }))
+    check(segments() == 2, ("重投后终态段数为准：%d 段"):format(segments()))
+
+    -- 重投：没有 contentIndex 时按到达顺序，终态多出来的草稿被收掉
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(970))
+    stub.stdout(S, job, record({
+        type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", content = "无索引重投" },
+    }))
+    stub.stdout(S, job, record({
+        type = "message_update",
+        assistantMessageEvent = { type = "thinking_end", content = "无索引重投" },
+    }))
+    stub.stdout(S, job, assistant_of(970, { thinking_block("无索引重投"), text_block("正文") }))
+    check(segments() == 1, ("无索引重投由终态收口：%d 段"):format(segments()))
+    expand_turn()
+    check(count_of(output(), "思考 2 ·") == 0, "多余的草稿段不留在过程里")
+
+    -- 同一轮的两条消息各一块同文：跨消息不合并
+    job = reset()
+    respond(job, {})
+    stub.stdout(S, job, start_of(950))
+    stub.stdout(S, job, thinking_end(0, "再确认一下"))
+    stub.stdout(S, job, assistant_of(950, { thinking_block("再确认一下"), tool_block("read") }, "toolUse"))
+    stub.stdout(S, job, record({ type = "tool_execution_start", toolCallId = "cread", toolName = "read", args = {} }))
+    stub.stdout(S, job, record({ type = "tool_execution_end", toolCallId = "cread", toolName = "read",
+        isError = false, result = { content = { text_block("内容") } }, durationMs = 5 }))
+    stub.stdout(S, job, start_of(951))
+    stub.stdout(S, job, thinking_end(0, "再确认一下"))
+    stub.stdout(S, job, assistant_of(951, { thinking_block("再确认一下"), text_block("正文") }))
+    check(segments() == 2, ("跨消息同文各算一段：%d 段"):format(segments()))
 end
 
 -- 重叠（整条在回包前到达）：历史里已有的消息不再从排队事件重放
@@ -523,6 +723,7 @@ local function run()
     check_branch()
     check_pages()
     check_interleave()
+    check_thinking_segments()
     check_overlap()
     check_overlap_across_ack()
     check_reentry()

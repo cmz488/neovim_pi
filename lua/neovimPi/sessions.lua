@@ -189,7 +189,8 @@ local function tree_items(tree, leafId)
     walk(tree, 0)
 
     local on_leaf, cursor = {}, leafId
-    while cursor ~= nil do
+    -- 父链可能成环：自环节点 pi 仍会当根节点原样返回，互指的两个节点也可能作为根出现
+    while cursor ~= nil and not on_leaf[cursor] do
         on_leaf[cursor] = true
         cursor = parents[cursor]
     end

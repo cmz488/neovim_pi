@@ -49,14 +49,14 @@ require("neovimPi").setup({
 
 | 命令 | 操作 |
 | --- | --- |
-| `:PiChat` | 打开当前项目的面板并聚焦输入框 |
+| `:PiChat` | 聚焦当前项目的输入框，跨标签页复用已有面板 |
 | `:PiHide` | 隐藏面板，保留进程、宽度和草稿 |
 | `:PiToggle` | 显示或隐藏面板 |
 | `:PiAbort` | 中断当前项目的任务 |
 | `:PiOlder` | 往前多读一页会话历史 |
 | `:PiCopy` | 复制输出区原文 Markdown 到当前寄存器 |
 | `:PiAddFile` | 把当前文件路径插入草稿（不读取文件、不发送） |
-| `:PiAddSelection` | 把最近一次视觉选区插入草稿（不发送） |
+| `:PiAddSelection` | 把视觉选区或指定行插入草稿（不发送） |
 | `:PiDialog` | 打开 pi 的待处理弹窗（面板隐藏时也能回应） |
 | `:PiQuit` | 结束当前项目的进程并丢弃草稿 |
 
@@ -98,7 +98,7 @@ Neovim 0.13 执行 `:restart` 时，插件会重建当前标签页可见的项�
 
 ## 命令候选
 
-在草稿行首输入 `/` 即可补全 `/model`、`/thinking`、`/new`、`/resume`、`/session`、`/tree`、`/fork`、`/clone` 和 `/compact`。内置命令标记为 `builtin`，同名时优先。扩展命令、提示模板和技能来自 pi 的 `get_commands`，换会话或重启后重新获取。`/` 列出全部、`/fi` 按前缀过滤、`/skill:` 只列技能（技能名不重复加前缀）。补全只在草稿以 `/` 开头、光标停在命令词末尾时触发，接受候选只替换命令名，已有空白时逐字节保留参数、无分隔符时才补空格；内置操作按完整命令词识别，`/model:inspect`、`/new/path` 不算内置。接受候选只把 `/命令名 ` 写进草稿，发送时保留参数由 pi 展开。`/model`、`/thinking`、`/new`、`/resume`、`/tree`、`/fork`、`/clone`、`/compact` 已接到 RPC 或原生菜单，命令本身不发给模型；其它内置操作（如 `/login`、`/mcp`）仍会提示需要在 pi 界面里执行，不当作聊天内容发送。
+在草稿行首输入 `/` 即可补全 `/model`、`/thinking`、`/new`、`/resume`、`/session`、`/tree`、`/fork`、`/clone` 和 `/compact`。内置命令标记为 `builtin`，同名时优先。扩展命令、提示模板和技能来自 pi 的 `get_commands`，换会话或重启后重新获取。`/` 列出全部、`/fi` 按前缀过滤、`/skill:` 只列技能（技能名不重复加前缀）。原生补全要求光标停在命令词或文件引用末尾，blink.cmp 支持在词中替换整词。接受命令候选只替换命令名，已有空白时逐字节保留参数、无分隔符时才补空格；内置操作按完整命令词识别，`/model:inspect`、`/new/path` 不算内置。接受候选只把 `/命令名 ` 写进草稿，发送时保留参数由 pi 展开。`/model`、`/thinking`、`/new`、`/resume`、`/tree`、`/fork`、`/clone`、`/compact` 已接到 RPC 或原生菜单，命令本身不发给模型；其它内置操作（如 `/login`、`/mcp`）仍会提示需要在 pi 界面里执行，不当作聊天内容发送。
 
 ## 模型与思考级别
 

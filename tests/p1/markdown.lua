@@ -215,10 +215,12 @@ local function check_marks_range()
     local border = find("PiMarkdownTableBorder", "─────┼─────")
     check(border ~= nil, "表格分隔线覆盖整行")
     check(find("PiMarkdownTable", "甲   │ 短") ~= nil, "表格数据行覆盖整行（短格补到列宽）")
+    -- 整行高亮＝覆盖整行的样式：纵向排版的键与值各占一段，不算重复
     local per_row = {}
     for _, item in ipairs(rows) do
         if item.group == "PiMarkdownTable" or item.group == "PiMarkdownTableBorder" then
-            per_row[item.row] = (per_row[item.row] or 0) + 1
+            local line = api.nvim_buf_get_lines(buf, item.row, item.row + 1, false)[1] or ""
+            if item.text == line then per_row[item.row] = (per_row[item.row] or 0) + 1 end
         end
     end
     local duplicated = false
@@ -927,6 +929,187 @@ local function check_table_padded()
     vim.wait(60)
 end
 
+-- Unicode 字素：ZWJ 连接、肤色修饰与变体选择符按显示宽度计，表格列不因此错位
+local function check_emoji_width()
+    local markdown = require("neovimPi.markdown")
+    local samples = { "👍", "👍🏽", "👨‍👩‍👧", "🇨🇳", "☺️", "❤️", "1️⃣", "e\u{0301}", "中文", "─" }
+    for _, text in ipairs(samples) do
+        local ours, shown = markdown.width(text), vim.fn.strdisplaywidth(text)
+        check(ours == shown, ("%s 宽度与显示一致：ours=%d nvim=%d"):format(text, ours, shown))
+    end
+    -- 字素簇不被折断：整簇作为独立片段参与折行
+    local pieces = markdown.split_words("a👨‍👩‍👧b")
+    local kept = 0
+    for _, piece in ipairs(pieces) do
+        if piece == "👨‍👩‍👧" then kept = kept + 1 end
+    end
+    check(kept == 1, "ZWJ 表情整簇保留：" .. vim.inspect(pieces))
+
+    -- 表格：行首竖线在显示列上对齐，末列不被 emoji 挤歪
+    local doc = table.concat({
+        "| 标记 | 说明 |",
+        "| --- | --- |",
+        "| 👍🏽 | 手势 |",
+        "| 中文 | 文字 |",
+        "| ☺️ | 笑脸 |",
+    }, "\n")
+    local result = markdown.render(doc, 40)
+    local columns = {}
+    for _, line in ipairs(result.lines) do
+        local at = line:find("│", 1, true)
+        if at then columns[#columns + 1] = vim.fn.strdisplaywidth(line:sub(1, at - 1)) end
+    end
+    check(#columns >= 4, "表格每行都有竖线：got " .. #columns)
+    for _, column in ipairs(columns) do
+        check(column == columns[1], "行首竖线在显示列上对齐：got " .. vim.inspect(columns))
+    end
+end
+
+-- 极窄窗口里的宽表格：先压紧分隔符给内容留列，实在放不下才按行纵向排版
+local function check_narrow_table_fallback()
+    use_config({ style = "rails", renderLatex = true })
+    local MARK = "窄表检查："
+    local doc = table.concat({
+        MARK,
+        "| 名称 | 状态 | 耗时 | 说明 |",
+        "| --- | --- | --- | --- |",
+        "| 构建 | 通过 | 12s | 缓存命中 |",
+        "| 测试 | 失败 | 3s | 断言不符 |",
+    }, "\n")
+    local win = view_win()
+    local saved = api.nvim_win_get_width(win)
+
+    -- 只取最后一条回复：从自己的标记行往后读，避免被前面用例留下的表格干扰
+    local function send()
+        local job = #S.jobs
+        stub.stdout(S, job, start_message())
+        stub.stdout(S, job, text_update(doc))
+        stub.stdout(S, job, end_message(doc))
+        vim.wait(80)
+        local buffer = api.nvim_buf_get_lines(view_buf(), 0, -1, false)
+        local from = 1
+        for index, line in ipairs(buffer) do
+            if line == MARK then from = index + 1 end
+        end
+        local rows = {}
+        for index = from, #buffer do rows[#rows + 1] = buffer[index] end
+        return rows
+    end
+
+    -- 20 列：四列表格放不下常规分隔符，压成单列竖线后仍完整可读
+    api.nvim_win_set_width(win, 20)
+    vim.wait(60)
+    local narrow = send()
+    check(#narrow > 0, "窄窗里仍有表格内容")
+    for _, row in ipairs(narrow) do
+        check(vim.fn.strdisplaywidth(row) <= 20, "窄窗表格行不越宽：" .. row)
+    end
+    local joined = table.concat(narrow, "\n")
+    check(joined:find("名称│状态", 1, true) ~= nil, "表头整行拼在一起：" .. joined)
+    check(joined:find("构建│通过", 1, true) ~= nil, "数据行整行拼在一起：" .. joined)
+    check(joined:find("缓存", 1, true) ~= nil and joined:find("断言", 1, true) ~= nil, "单元格内容不丢")
+
+    -- 复制仍是原文，压缩分隔符不进寄存器
+    api.nvim_set_current_win(win)
+    for index, line in ipairs(api.nvim_buf_get_lines(view_buf(), 0, -1, false)) do
+        if line:find("构建", 1, true) then
+            api.nvim_win_set_cursor(win, { index, 0 })
+            break
+        end
+    end
+    vim.cmd("PiCopy")
+    check(vim.fn.getreg(vim.v.register) == doc, "压缩后复制仍是原文：" .. vim.inspect(vim.fn.getreg(vim.v.register)))
+    back_to_prompt()
+
+    -- 22 列：常规分隔符只够每列一个字，改用压紧分隔符保住内容列
+    api.nvim_win_set_width(win, 22)
+    vim.wait(60)
+    local cramped = send()
+    local cramped_text = table.concat(cramped, "\n")
+    for _, row in ipairs(cramped) do
+        check(vim.fn.strdisplaywidth(row) <= 22, "22 列时表格行不越宽：" .. row)
+    end
+    check(cramped_text:find("名称│状态", 1, true) ~= nil, "22 列时改用压紧分隔符：" .. cramped_text)
+
+    -- 10 列：连单列竖线都放不下，按行纵向排版
+    api.nvim_win_set_width(win, 10)
+    vim.wait(60)
+    local stacked = send()
+    local stacked_text = table.concat(stacked, "\n")
+    check(stacked_text:find("名称: 构建", 1, true) ~= nil, "放不下时按行纵向排版：" .. stacked_text)
+    for _, row in ipairs(stacked) do
+        check(vim.fn.strdisplaywidth(row) <= 10, "纵向排版不越宽：" .. row)
+    end
+
+    -- 宽窗恢复：常规分隔符与列对齐照旧
+    api.nvim_win_set_width(win, 100)
+    vim.wait(60)
+    local wide = table.concat(send(), "\n")
+    check(wide:find("名称 │ 状态", 1, true) ~= nil, "宽窗恢复常规分隔符：" .. wide)
+    api.nvim_win_set_width(win, saved)
+    vim.wait(60)
+end
+
+-- 任意宽度下表格都不输出超宽行：常规 → 压紧 → 纵向，总有一档放得下
+local function check_table_width_invariant()
+    use_config({ style = "rails", renderLatex = true })
+    local markdown = require("neovimPi.markdown")
+    local atoms = { "中文", "a", "word", "12s", "👍🏽", "…", "很长很长的单元格内容", "x y", "" }
+    local seed = 20260101
+    math.randomseed(seed)
+    local checked = 0
+    for _ = 1, 40 do
+        local columns = math.random(1, 5)
+        local lines = {}
+        for row = 1, math.random(2, 4) do
+            local cells = {}
+            for column = 1, columns do cells[column] = atoms[math.random(#atoms)] end
+            lines[#lines + 1] = "| " .. table.concat(cells, " | ") .. " |"
+            if row == 1 then
+                local marks = {}
+                for column = 1, columns do marks[column] = "---" end
+                lines[#lines + 1] = "| " .. table.concat(marks, " | ") .. " |"
+            end
+        end
+        local doc = table.concat(lines, "\n")
+        for _, limit in ipairs({ 10, 13, 17, 24, 40, 60 }) do
+            local result = markdown.render(doc, limit)
+            for _, line in ipairs(result.lines) do
+                checked = checked + 1
+                check(markdown.width(line) <= limit,
+                    ("宽度 %d 的表格行不越宽：got %d 行 %q 源 %q"):format(limit, markdown.width(line), line, doc))
+            end
+        end
+    end
+    check(checked > 1000, "覆盖足够多的表格行：" .. checked)
+end
+
+-- 制表符：按所在显示列与缓冲区制表位算宽，展示时展开，字节坐标跟着展开后的文本
+local function check_tab_width()
+    use_config({ style = "rails", renderLatex = true })
+    local markdown = require("neovimPi.markdown")
+    local saved = vim.o.tabstop
+    vim.o.tabstop = 8
+    local width8 = markdown.render("a\tb", 40).lines[1]
+    check(width8 == "a" .. string.rep(" ", 7) .. "b", "tabstop=8 时按 8 列对齐：got " .. vim.inspect(width8))
+    vim.o.tabstop = 4
+    local width4 = markdown.render("a\tb", 40).lines[1]
+    check(width4 == "a" .. string.rep(" ", 3) .. "b", "tabstop=4 时按 4 列对齐：got " .. vim.inspect(width4))
+    vim.o.tabstop = 8
+
+    -- 非零起始列：引用前缀占 2 列，制表位仍停在 8
+    local quote = markdown.render("> \tb", 40).lines[1]
+    check(quote == "│ " .. string.rep(" ", 6) .. "b", "非零起始列按实际列对齐：got " .. vim.inspect(quote))
+    -- 中文与 tab 混排：展开后按显示列计宽，与 Neovim 的显示宽度一致
+    check(markdown.width("中文\tb") == vim.fn.strdisplaywidth("中文\tb"),
+        "中文之后 tab 补到下一个制表位：got " .. markdown.width("中文\tb"))
+    -- 高亮字节坐标贴住展开后的文字
+    local plain, marks = markdown.inline("**粗**\t后")
+    check(plain == "粗" .. string.rep(" ", 6) .. "后", "行内展开 tab：got " .. vim.inspect(plain))
+    check(#marks == 1 and plain:sub(marks[1].col + 1, marks[1].end_col) == "粗", "展开后加粗片段字节正确")
+    vim.o.tabstop = saved
+end
+
 -- 反复开关面板不累积全局 autocmd
 local function check_reopen()
     local function count()
@@ -976,6 +1159,10 @@ local function run()
     check_table_math()
     check_table_stream()
     check_table_padded()
+    check_emoji_width()
+    check_narrow_table_fallback()
+    check_table_width_invariant()
+    check_tab_width()
     check_marks_range()
     check_reflow()
     check_copy()

@@ -665,6 +665,101 @@ local function check_preview_count()
     check(diff_preview:find("其余 22 行差异", 1, true) ~= nil, "差异省略行数按全文行数计算")
 end
 
+-- 结尾换行不是额外一行：工具输出常以换行结束，预览与全览都不因此多算一行
+local function check_preview_trailing_break()
+    configure({ style = "rails", icons = "unicode" })
+    local body = {}
+    for index = 1, 20 do body[#body + 1] = ("第 %d 行"):format(index) end
+    local text = table.concat(body, "\n") .. "\n"
+
+    local turn = process.new()
+    process.start_call(turn, "c1", "bash", { command = "seq 20" })
+    process.end_call(turn, "c1", "bash", 30, false, { content = { { type = "text", text = text } } })
+    turn.state = "waiting"
+    turn.expanded = true
+    turn.group_expanded = { [1] = true }
+    local call = process.tool_groups(turn)[1].calls[1]
+    call.view = 1
+    local preview = table.concat(view.render(turn, 90), "\n")
+    check(preview:find("其余 12 行", 1, true) ~= nil, "结尾换行不多算一行：" .. preview)
+    call.view = 2
+    local shown, blank = 0, 0
+    for _, line in ipairs(view.render(turn, 90)) do
+        if line:find("输出 第", 1, true) then shown = shown + 1 end
+        if line:match("^ +输出 ?$") then blank = blank + 1 end
+    end
+    check(shown == 20, "全览给出 20 行正文：got " .. shown)
+    check(blank == 0, "全览没有多余的空输出行：got " .. blank)
+
+    -- 短输出同理：一行加结尾换行不该提示还有剩余行
+    local short = process.new()
+    process.start_call(short, "c2", "bash", { command = "echo hi" })
+    process.end_call(short, "c2", "bash", 5, false, { content = { { type = "text", text = "只有一行\n" } } })
+    short.state = "waiting"
+    short.expanded = true
+    short.group_expanded = { [1] = true }
+    process.tool_groups(short)[1].calls[1].view = 1
+    local short_text = table.concat(view.render(short, 90), "\n")
+    check(short_text:find("其余", 1, true) == nil, "短输出以换行结束时没有剩余行提示：" .. short_text)
+end
+
+-- 制表符：按所在显示列与缓冲区制表位展开，预览截断不再超出窗口
+local function check_tab_preview()
+    configure({ style = "rails", icons = "unicode" })
+    local win = view_win()
+    local saved_width = api.nvim_win_get_width(win)
+    local saved_step = vim.o.tabstop
+
+    -- 面板每次重开都会换窗口，宽度按新窗口设
+    local function preview_at(width, step)
+        vim.o.tabstop = step
+        local job = reset()
+        api.nvim_win_set_width(view_win(), width)
+        vim.wait(60)
+        local text = "前\tX\t" .. string.rep("x", 60)
+        stub.stdout(S, job, start())
+        stub.stdout(S, job, tool_start("c1", "bash", { command = "make" }))
+        stub.stdout(S, job, record({
+            type = "tool_execution_end", toolCallId = "c1", toolName = "bash", durationMs = 5, isError = false,
+            result = { content = { { type = "text", text = text } } },
+        }))
+        stub.stdout(S, job, delta("正文"))
+        stub.stdout(S, job, finish("正文"))
+        stub.stdout(S, job, settled())
+        vim.wait(80)
+        toggle(row_of("过程"))
+        toggle(row_of("命令 × 1"))
+        toggle(row_of("bash ·"))
+        for _, line in ipairs(lines()) do
+            if line:find("输出 前", 1, true) then return line, api.nvim_win_get_width(view_win()) end
+        end
+    end
+
+    local narrow, width8 = preview_at(40, 8)
+    assert(narrow, "找不到带制表符的预览行")
+    check(vim.fn.strdisplaywidth(narrow) <= width8, "预览按制表位展开后不越宽：" .. narrow)
+    check(narrow:find("…$") ~= nil, "超长输出仍带省略号")
+    check(vim.fn.strdisplaywidth(narrow:match("^(.-)X")) % 8 == 0, "标签后的 X 对齐制表位")
+    check(vim.fn.strdisplaywidth(narrow:match("^(.-)x")) % 8 == 0, "连续制表符按 8 列对齐")
+
+    -- 制表位改成 4：同一行展开后的空格随缓冲区设置变化
+    local tight, width4 = preview_at(40, 4)
+    assert(tight, "制表位 4 时找不到预览行")
+    check(vim.fn.strdisplaywidth(tight:match("^(.-)X")) % 4 == 0, "标签后的 X 对齐制表位")
+    check(vim.fn.strdisplaywidth(tight:match("^(.-)x")) % 4 == 0, "连续制表符按 4 列对齐")
+    check(vim.fn.strdisplaywidth(tight) <= width4, "制表位 4 时预览也不越宽：" .. tight)
+
+    -- 宽窗恢复：预览仍然完整可读
+    local wide, width_wide = preview_at(120, 8)
+    assert(wide, "宽窗里找不到预览行")
+    check(vim.fn.strdisplaywidth(wide) <= width_wide, "宽窗预览不越宽")
+    check(wide:find("xxxx", 1, true) ~= nil, "宽窗里仍能看到正文")
+
+    vim.o.tabstop = saved_step
+    api.nvim_win_set_width(view_win(), saved_width)
+    vim.wait(60)
+end
+
 -- 渲染成本：长参数与长正文只在内容变化时扫描一次，重复重绘不随长度增长
 local function average_ms(fn, times)
     collectgarbage()
@@ -807,6 +902,8 @@ local function run()
     check_reading_position()
     check_render_contract()
     check_preview_count()
+    check_preview_trailing_break()
+    check_tab_preview()
     check_render_cost()
     check_styles()
     check_narrow_render()

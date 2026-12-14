@@ -21,7 +21,9 @@ local function matching_entries(directory, prefix, wanted)
     if not ok or not entries then return {} end
     local matches = {}
     for name, kind in entries do
-        if name ~= ".git" and name ~= "node_modules" then
+        -- 换行写不进单行的 @ 引用，这类名字既不展示也不能接受
+        local usable = name ~= ".git" and name ~= "node_modules" and name:find("\n", 1, true) == nil
+        if usable then
             local label = prefix .. name .. (kind == "directory" and "/" or "")
             -- 目录是目标的祖先时只下探，不把它作为命中项返回。
             local hit = vim.startswith(label, wanted)
@@ -222,6 +224,26 @@ function M.suggestions(session, buf, row, col)
     return populate(session, buf, context)
 end
 
+--- 光标是否停在引用末尾：插入模式停在词尾之后，普通模式只能停在最后一个字符上。
+--- Vim 在两次回调之间会先删掉光标之后的引用，那时 end_col 自然等于光标列。
+---@param line string
+---@param cursor_col integer 0 起的列
+---@param end_col integer 引用结束列（0 起）
+---@param insert boolean 是否处于插入模式
+---@return boolean
+local function at_reference_end(line, cursor_col, end_col, insert)
+    if cursor_col >= end_col then return true end
+    -- 插入模式光标落在引用中间：Vim 只替换到光标，尾部旧内容会留在原处
+    if insert then return false end
+    -- 普通模式光标最多停在最后一个字符上，此时剩余部分正好是一个字符
+    local tail = line:sub(cursor_col + 1, end_col)
+    local lead = tail:byte(1)
+    if not lead then return true end
+    local width = 1
+    if lead >= 0xF0 then width = 4 elseif lead >= 0xE0 then width = 3 elseif lead >= 0xC0 then width = 2 end
+    return #tail == width
+end
+
 --- 草稿的原生补全只接管文件引用与首行命令。
 ---@param findstart integer
 ---@param base string
@@ -233,8 +255,11 @@ function M.omnifunc(findstart, base)
     local cursor = api.nvim_win_get_cursor(0)
     local suggestion = locate(buf, cursor[1], cursor[2])
     if not suggestion then return findstart == 1 and -3 or {} end
-    -- 命令原生补全只在命令词末尾触发，词中间补全会把旧尾部留在后面
-    if suggestion.kind == "command" and cursor[2] ~= suggestion.end_col then
+    -- 原生补全只能从引用起点替换到光标：光标之后还有引用内容时，
+    -- 旧尾部会留在原处（路径重复），或在重新查询时被当成前缀（查不到候选）。
+    local line = api.nvim_buf_get_lines(buf, cursor[1] - 1, cursor[1], false)[1] or ""
+    local insert = api.nvim_get_mode().mode == "i"
+    if not at_reference_end(line, cursor[2], suggestion.end_col, insert) then
         return findstart == 1 and -3 or {}
     end
     if findstart == 1 then return suggestion.start_col + 1 end

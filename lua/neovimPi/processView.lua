@@ -220,14 +220,18 @@ local function head_lines(text, limit)
 end
 
 --- 一段正文的分段：预览只切前几行，全览才整份切分。
+--- 结尾的换行符不算额外一行：工具输出常以换行结束，否则预览与全览会多报一行。
 ---@param text string
 ---@param view integer
 ---@return string[] lines
 ---@return integer count
 local function split_body(text, view)
-    if view == 1 then return head_lines(text, PREVIEW_ROWS) end
-    local lines = vim.split(text, "\n", { plain = true })
-    return lines, #lines
+    local lines, count = head_lines(text, view == 1 and PREVIEW_ROWS or math.huge)
+    if count > 1 and text:sub(-1) == "\n" then
+        count = count - 1
+        if #lines > count then lines[#lines] = nil end
+    end
+    return lines, count
 end
 
 -- 参数展示文本按参数对象缓存：同一份参数只编码压平一次，长参数不会每帧重做
@@ -320,14 +324,20 @@ local function args_line(call)
 end
 
 --- 调用正文：参数、输出与差异；预览层级按行数截断并提示再展开。
-local function body_rows(rows, call, view)
+---@param start? integer 行首已占的显示列，制表符与它对齐
+---@param runtime? table 渲染期取值（tabstop）
+local function body_rows(rows, call, view, start, runtime)
     if view < 1 then return end
+    local origin = (start or 0) + #"      "
     local function put(text, clipping)
-        rows[#rows + 1] = { text = "      " .. text, clip = clipping }
+        -- 标签和差异符号也占显示列，只展开实际展示的行。
+        local expanded = markdown.expand_tabs(text, origin, runtime)
+        rows[#rows + 1] = { text = "      " .. expanded, clip = clipping }
     end
     local args = args_line(call)
     if args then put("参数 " .. args, view == 1) end
     local body = call.output or call.partial
+    local diff = call.diff or call.partial_diff
     if body then
         -- 失败时这一块内容是失败原因
         local label = call.failed and "失败" or (call.done and "输出" or "执行中")
@@ -337,7 +347,6 @@ local function body_rows(rows, call, view)
             put(("… 其余 %d 行 · 再展开查看全部"):format(count - #all), view == 1)
         end
     end
-    local diff = call.diff or call.partial_diff
     if diff then
         local all, count = split_body(diff, view)
         for _, line in ipairs(all) do
@@ -359,7 +368,7 @@ local function thinking_line(block, index, config)
 end
 
 --- 打开后按到达顺序交错排列思考与工具组。
-local function step_rows(turn, groups, config)
+local function step_rows(turn, groups, config, start, runtime)
     local rows, items = {}, {}
     for index, block in ipairs(turn.thinking) do
         items[#items + 1] = { seq = block.seq or 0, kind = "thinking", index = index, block = block }
@@ -377,7 +386,8 @@ local function step_rows(turn, groups, config)
             rows[#rows + 1] = { text = thinking_line(item.block, item.index, config), clip = true,
                 kind = "thinking", index = item.index }
             if item.block.expanded then
-                for _, line in ipairs(vim.split(item.block.text, "\n", { plain = true })) do
+                local text = markdown.expand_tabs(item.block.text, (start or 0) + #"      ", runtime)
+                for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
                     rows[#rows + 1] = { text = "      " .. line, clip = false }
                 end
             end
@@ -391,7 +401,7 @@ local function step_rows(turn, groups, config)
                     local view = process.call_view(call)
                     rows[#rows + 1] = { text = call_line(call, config), clip = true,
                         kind = "call", index = item.index, call = call_index }
-                    body_rows(rows, call, view)
+                    body_rows(rows, call, view, start, runtime)
                 end
             end
         end
@@ -414,14 +424,14 @@ local function append_rows(lines, rowmap, rows, lead, limit)
 end
 
 --- 整轮收起时仍然露出的部分：写入的差异与失败的调用，普通工具与思考收起。
-local function vital_rows(groups, config)
+local function vital_rows(groups, config, start, runtime)
     local rows = {}
     for group_index, group in ipairs(groups) do
         for call_index, call in ipairs(group.calls) do
             if process.pinned(call) or call.failed then
                 rows[#rows + 1] = { text = call_line(call, config), clip = true,
                     kind = "call", index = group_index, call = call_index }
-                body_rows(rows, call, process.call_view(call))
+                body_rows(rows, call, process.call_view(call), start, runtime)
             end
         end
     end
@@ -431,9 +441,10 @@ end
 --- 渲染一轮：摘要行、按需展开的过程与两种边线。
 ---@param turn table
 ---@param width integer|nil
+---@param options? table 渲染期取值（tabstop），取自输出缓冲区
 ---@return string[] lines
 ---@return table[] rowmap
-function M.render(turn, width)
+function M.render(turn, width, options)
     local config = icons.options()
     local groups = process.tool_groups(turn)
     local stats = collect(turn, groups)
@@ -443,7 +454,7 @@ function M.render(turn, width)
     if not turn.expanded then
         -- 整轮收起：摘要下直接给写入差异与失败原因，其余仍收起
         local limit = type(width) == "number" and math.max(1, width) or nil
-        append_rows(lines, rowmap, vital_rows(groups, config), "", limit)
+        append_rows(lines, rowmap, vital_rows(groups, config, 0, options), "", limit)
         return lines, rowmap
     end
 
@@ -467,7 +478,7 @@ function M.render(turn, width)
 
     local lead = framed and style.lead() or ""
     local limit = type(width) == "number" and math.max(1, width - markdown.width(lead)) or nil
-    append_rows(lines, rowmap, step_rows(turn, groups, config), lead, limit)
+    append_rows(lines, rowmap, step_rows(turn, groups, config, markdown.width(lead), options), lead, limit)
     if framed then lines[#lines + 1] = style.bottom(width) end
     return lines, rowmap
 end

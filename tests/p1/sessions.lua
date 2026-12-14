@@ -268,6 +268,53 @@ local TREE = {
     leafId = "u2",
 }
 
+-- 父链成环：pi 会把 parentId 指向自己的节点当根返回，互指的两个节点也可能一起出现
+local CYCLE_TREE = {
+    tree = {
+        { entry = { type = "message", id = "s1", parentId = "s1", timestamp = "t1",
+            message = { role = "user", content = "自环节点" } }, children = {} },
+        { entry = { type = "message", id = "c1", parentId = "c2", timestamp = "t2",
+            message = { role = "user", content = "环甲" } }, children = {} },
+        { entry = { type = "message", id = "c2", parentId = "c1", timestamp = "t3",
+            message = { role = "user", content = "环乙" } }, children = {} },
+    },
+    leafId = "s1",
+}
+
+--- 当前分支上的条目 id，按标记收集。
+local function marked_ids()
+    local marked = {}
+    for _, item in ipairs(menu and menu.items or {}) do
+        if item.label:find("•", 1, true) then marked[#marked + 1] = item.id end
+    end
+    return marked
+end
+
+-- 会话树的父链成环时不能卡住，标记与导航语义与正常树一致
+local function check_tree_cycle()
+    local job = reset()
+    submit_text("/tree", { 1, 0 })
+    answer(job, "get_tree", CYCLE_TREE)
+    check(menu ~= nil and #menu.items == 3, "父链成环时仍列出全部节点")
+    local marked = marked_ids()
+    check(#marked == 1 and marked[1] == "s1", "自环节点只标记自己")
+
+    job = reset()
+    submit_text("/tree", { 1, 0 })
+    local crossed = vim.deepcopy(CYCLE_TREE)
+    crossed.leafId = "c1"
+    answer(job, "get_tree", crossed)
+    check(menu ~= nil and #menu.items == 3, "叶子落在互指的环里时仍列出全部节点")
+    marked = marked_ids()
+    check(#marked == 2 and marked[1] == "c1" and marked[2] == "c2", "互指的两个节点都带当前标记")
+
+    local before = #commands_of(job, "navigate_tree")
+    menu.choose(menu.items[2])
+    vim.wait(30)
+    local list = commands_of(job, "navigate_tree")
+    check(#list == before + 1 and list[#list].entryId == "c1", "成环时导航请求仍指向所选条目")
+end
+
 -- 会话树：当前分支带标记，旧版没有导航时从用户消息 fork 回退
 local function check_tree()
     local job = reset()
@@ -763,6 +810,7 @@ local function run()
     check_new()
     check_resume()
     check_tree()
+    check_tree_cycle()
     check_fork()
     check_clone_and_compact()
     check_isolation()

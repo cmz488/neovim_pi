@@ -258,7 +258,7 @@ local function set_editor_text(session, record)
             ("扩展请求写入编辑器，草稿非空已保留：%s"):format(snippet(text)), "warning")
         return
     end
-    local lines = vim.split(text, "\n", { plain = true })
+    local lines = vim.split(text, "\r?\n")
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     local win = prompt_window(session)
     if win then

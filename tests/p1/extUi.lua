@@ -357,6 +357,9 @@ local function check_editor_text_blank()
     check(api.nvim_win_get_cursor(prompt_win())[1] == 2, "光标落在写入内容末尾")
     check(prompt_count(job) == 0, "写入编辑器不自动发送")
     check(#replies(job) == 0, "写入编辑器不发送答复")
+    set_draft("")
+    request(job, { type = "extension_ui_request", method = "set_editor_text", text = "甲\r\n乙\r\n" })
+    check(draft() == "甲\n乙\n", "扩展写入 CRLF 时保留末尾换行且不残留回车")
 end
 
 -- 已有草稿时拒绝覆盖，给出可见提示，仍然不发送

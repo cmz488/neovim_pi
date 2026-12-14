@@ -47,29 +47,41 @@ local function content_lines(request)
     return { "" }
 end
 
+--- 弹窗缓冲区不接受内嵌换行：标题与选项先拆成多行，非字符串先转成文本。
+---@param value any
+---@return string[]
+local function text_lines(value)
+    local text = type(value) == "string" and value or (value ~= nil and tostring(value) or "")
+    return vim.split(text, "\n", { plain = true })
+end
+
 --- 选择与确认的正文：标题、消息、选项与键位提示。
 ---@param request table
----@return string[]
+---@return string[] lines
+---@return table option_rows 每个选项首行的行号
 local function dialog_lines(request)
-    local lines = { request.title or "" }
+    local lines = {}
+    local option_rows = {}
+    for _, line in ipairs(text_lines(request.title)) do lines[#lines + 1] = line end
     if request.method == "confirm" then
         if type(request.message) == "string" and request.message ~= "" then
             lines[#lines + 1] = ""
-            for _, line in ipairs(vim.split(request.message, "\n", { plain = true })) do
-                lines[#lines + 1] = line
-            end
+            for _, line in ipairs(text_lines(request.message)) do lines[#lines + 1] = line end
         end
         lines[#lines + 1] = ""
         lines[#lines + 1] = "y 确认 · n 拒绝 · q 取消"
-        return lines
+        return lines, option_rows
     end
     lines[#lines + 1] = ""
     for index, option in ipairs(request.options) do
-        lines[#lines + 1] = ("%d. %s"):format(index, tostring(option))
+        local parts = text_lines(option)
+        lines[#lines + 1] = ("%d. %s"):format(index, parts[1])
+        option_rows[index] = #lines
+        for part = 2, #parts do lines[#lines + 1] = parts[part] end
     end
     lines[#lines + 1] = ""
     lines[#lines + 1] = "j/k 移动 · 回车确认 · q 取消"
-    return lines
+    return lines, option_rows
 end
 
 --- 浮窗尺寸：按内容宽度居中，编辑类限宽，高度按行数限高。
@@ -190,7 +202,9 @@ local function bind(request, buf, handlers)
     local function move(step)
         local count = math.max(#request.options, 1)
         request.index = math.max(1, math.min((request.index or 1) + step, count))
-        pcall(api.nvim_win_set_cursor, request.win, { request.first_option + request.index - 1, 0 })
+        -- 多行选项占多个行号，光标按当前选项的首行定位
+        local row = request.option_rows and request.option_rows[request.index]
+        if row then pcall(api.nvim_win_set_cursor, request.win, { row, 0 }) end
     end
     map("n", "j", function() move(1) end)
     map("n", "<Down>", function() move(1) end)
@@ -237,7 +251,12 @@ end
 function M.present(session, request, handlers)
     capture_origin(session, request)
     local editable = is_text(request.method)
-    local lines = editable and content_lines(request) or dialog_lines(request)
+    local lines, option_rows
+    if editable then
+        lines = content_lines(request)
+    else
+        lines, option_rows = dialog_lines(request)
+    end
     local buf = api.nvim_create_buf(false, true)
     vim.bo[buf].buftype = "nofile"
     vim.bo[buf].bufhidden = "wipe"
@@ -256,7 +275,7 @@ function M.present(session, request, handlers)
     vim.bo[buf].modifiable = editable
     local width, height = geometry(request, lines)
     request.buf = buf
-    request.first_option = request.method == "select" and 3 or nil
+    request.option_rows = option_rows
     request.win = api.nvim_open_win(buf, true, window_config(request, width, height))
     bind(request, buf, handlers)
     if editable then

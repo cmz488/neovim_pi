@@ -204,6 +204,7 @@ end
 ---@param record table
 function M.request(session, process, record)
     -- 同一进程内同一 ID 只处理一次：正在展示、排队、已答复、已超时都丢弃
+    if record.id == nil or record.id == vim.NIL or record.id == "" then return end
     local registry = seen(process)
     if registry[record.id] then return end
     local request = {

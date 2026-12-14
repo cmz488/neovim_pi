@@ -72,11 +72,51 @@ local function current_turn(session)
     return turn
 end
 
+-- 一条助手消息一个编号，思考段按到达顺序在各消息内编号：
+-- 流式草稿与 message_end 的终态内容按 “消息 + 第几段思考” 对齐，与正文在前的顺序无关。
+--- 当前正在流式接收的助手消息；没有就另起一条，思考段计数随之归零。
+local function current_message(turn)
+    if not turn.streaming_message then
+        turn.message_count = (turn.message_count or 0) + 1
+        turn.streaming_message = turn.message_count
+        turn.thinking_count = 0
+        turn.thinking_index = {}
+    end
+    return turn.streaming_message
+end
+
+--- 本条消息里的思考段号：明确给了 contentIndex 时同索引复用同一段，没有时按到达顺序。
+---@return integer message, integer ordinal
+local function thinking_ordinal(turn, index)
+    local message = current_message(turn)
+    if index == nil then
+        turn.thinking_count = (turn.thinking_count or 0) + 1
+        return message, turn.thinking_count
+    end
+    turn.thinking_index = turn.thinking_index or {}
+    local known = turn.thinking_index[index]
+    if known then return message, known end
+    turn.thinking_count = (turn.thinking_count or 0) + 1
+    turn.thinking_index[index] = turn.thinking_count
+    return message, turn.thinking_count
+end
+
+--- 当前消息收尾：返回编号并清掉流式标记、段号与草稿，下一条消息另起编号。
+local function finish_message(turn)
+    local message = current_message(turn)
+    turn.streaming_message = nil
+    turn.thinking_count = nil
+    turn.thinking_index = nil
+    turn.thinking_draft = nil
+    return message
+end
+
 EVENTS.message_start = function(session, record)
     local message = record.message
     -- 用户提示在发送时已本地插入，这里只跟踪助手回复
     if type(message) ~= "table" or message.role ~= "assistant" then return end
-    current_turn(session)
+    -- 增量先于 message_start 时这条记录属于同一条消息，编号不换
+    current_message(current_turn(session))
     set_state(session, "running")
 end
 
@@ -112,8 +152,12 @@ local function thinking_delta(session, update)
             turn.thinking_draft = turn.thinking_draft or {}
             text = turn.thinking_draft[index] or ""
         end
-        process.add_thinking(turn, text)
-        turn.thinking_draft = nil
+        -- 只清这一段自己的草稿：同一消息里其它块可能还在增量中
+        if turn.thinking_draft then turn.thinking_draft[index] = nil end
+        if text ~= "" then
+            local message, ordinal = thinking_ordinal(turn, tonumber(update.contentIndex))
+            process.add_thinking(turn, text, { message = message, index = ordinal })
+        end
     end
 end
 
@@ -137,16 +181,23 @@ EVENTS.message_end = function(session, record)
     if type(message) ~= "table" or message.role ~= "assistant" then return end
     local turn = current_turn(session)
     -- 以最终消息里的思考块为准，流式草稿不再重复记录
+    local ordinal, thinking = finish_message(turn), 0
     if type(message.content) == "table" then
         for _, block in ipairs(message.content) do
             if type(block) == "table" and block.type == "thinking" then
-                process.add_thinking(turn, block.thinking)
+                -- 同一条消息的同一段覆盖流式草稿，换消息或换段号就另算一段
+                if type(block.thinking) == "string" and block.thinking ~= "" then
+                    thinking = thinking + 1
+                    process.add_thinking(turn, block.thinking, { message = ordinal, index = thinking })
+                end
             elseif type(block) == "table" and block.type == "toolCall" then
                 -- 只登记调用，是否执行完毕看 tool_execution_end
                 process.start_call(turn, block.id, block.name)
             end
         end
-        turn.thinking_draft = nil
+        -- 终态带了思考块时以它为准，重投或多余的流式草稿在这里收掉；
+        -- 终态根本不带思考块时保留流式内容，不把已经看到的段删掉
+        if thinking > 0 then process.settle_thinking(turn, ordinal, thinking) end
     end
     transcript.finish_assistant(session, message)
     -- 一轮可能还有后续工具与消息，这里不改状态，等 agent_settled

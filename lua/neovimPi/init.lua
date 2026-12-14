@@ -60,7 +60,7 @@ local function hide_others(active)
     local dialog = require("neovimPi.dialog")
     for _, session in pairs(sessions) do
         if session ~= active then
-            if panel.visible(session) then panel.hide(session) end
+            if panel.visible_anywhere(session) then panel.hide(session) end
             -- 面板已隐藏时浮窗仍可能存在，切项目时也要收起
             dialog.hide(session)
         end
@@ -118,7 +118,8 @@ end
 function M.hide()
     local session = current()
     if not session then return end
-    if panel.visible(session) then return panel.hide(session) end
+    -- 面板可能在别的标签页：那里也要收起，但不改变当前焦点
+    if panel.visible_anywhere(session) then return panel.hide(session) end
     -- 面板已经隐藏时，扩展请求仍可能用 :PiDialog 开着浮窗
     require("neovimPi.dialog").hide(session)
 end
@@ -140,22 +141,44 @@ function M.add_file()
     vim.notify("pi: 已插入文件路径 " .. path, vim.log.levels.INFO)
 end
 
---- 把最近一次视觉选区插入草稿；只插所选文字，不发送。
-function M.add_selection()
-    local session = current()
-    if not session then return end
+--- 选区的原文：命令范围与视觉标记一致时按视觉类型精确取，显式行范围按指定行取。
+---@param range integer|nil 命令给出的范围，0 表示没有范围
+---@param line1 integer|nil 范围起始行
+---@param line2 integer|nil 范围结束行
+---@return string[]|nil lines
+local function selected_lines(range, line1, line2)
     local start = vim.fn.getpos("'<")
     local finish = vim.fn.getpos("'>")
-    if start[2] == 0 or finish[2] == 0 then
-        return vim.notify("pi: 没有可用的视觉选区", vim.log.levels.WARN)
+    local marked = start[2] > 0 and finish[2] > 0
+    if type(range) == "number" and range > 0 and type(line1) == "number" and type(line2) == "number" then
+        -- 范围与视觉标记对不上时按指定行取，避免插入上一次的旧选区
+        if not marked or start[2] ~= line1 or finish[2] ~= line2 then
+            local ok, lines = pcall(api.nvim_buf_get_lines, 0, line1 - 1, line2, false)
+            return ok and lines or nil
+        end
+    elseif not marked then
+        return nil
     end
     -- getregion 按视觉模式取选区，列按字节处理，中文与部分行都对
     local mode = vim.fn.visualmode()
     local ok, region = pcall(vim.fn.getregion, start, finish, { type = mode == "" and "v" or mode })
-    if not ok or type(region) ~= "table" or #region == 0 then
+    if not ok or type(region) ~= "table" or #region == 0 then return nil end
+    return region
+end
+
+--- 把视觉选区插入草稿；只插所选文字，不发送。
+--- 视觉模式下按 : 会被 Vim 补上可视范围，范围与标记一致时按字符、行、块精确取；
+--- 显式行范围与标记不一致时取指定行，不会插入旧的视觉选区。
+---@param range integer|nil
+---@param line1 integer|nil
+---@param line2 integer|nil
+function M.add_selection(range, line1, line2)
+    local session = current()
+    if not session then return end
+    local lines = selected_lines(range, line1, line2)
+    if not lines then
         return vim.notify("pi: 没有可用的视觉选区", vim.log.levels.WARN)
     end
-    local lines = region
     local text = table.concat(lines, "\n")
     if not require("neovimPi.candidates").insert(session, text) then
         return vim.notify("pi: 没有可插入的提示输入框", vim.log.levels.WARN)
@@ -209,7 +232,7 @@ end
 
 function M.toggle()
     local session = current()
-    if session and panel.visible(session) then return M.hide() end
+    if session and panel.visible_anywhere(session) then return M.hide() end
     M.open()
 end
 

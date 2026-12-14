@@ -277,6 +277,16 @@ local function check_many_files()
     check(#candidates.items(many, "") <= 200, "无前缀时仍限制数量")
 end
 
+-- 文件名带换行：写不进单行的 @ 引用，候选里不出现，也就不会在接受时报错
+local function check_newline_name()
+    reset()
+    local weird = PROJECT .. "/换行\n名字.txt"
+    vim.fn.writefile({ "x" }, weird)
+    check(#candidates.items(PROJECT, "换行") == 0, "文件名带换行不进候选")
+    check(#vim.b[prompt_buf()].pi_candidates("换行") == 0, "统一接口同样过滤换行名")
+    vim.fn.delete(weird)
+end
+
 -- PiHide 之后插入多行内容不报错
 local function check_hidden_insert()
     local job = reset()
@@ -297,6 +307,28 @@ local function check_hidden_insert()
     vim.wait(40)
     check(draft():find("行一", 1, true) ~= nil and draft():find("行二", 1, true) ~= nil, "隐藏期间的多行插入保留")
     job = job
+end
+
+-- 引用内部：输入后把光标退到 @ 引用中间再补全，旧尾部不会被重复
+local function check_native_inside_reference()
+    reset()
+    -- 真实输入：从空草稿输入 text，左移 back 个字符后触发补全并接受
+    local function typed(text, back, label, expected)
+        api.nvim_set_current_win(prompt_win())
+        api.nvim_buf_set_lines(prompt_buf(), 0, -1, false, { "" })
+        api.nvim_win_set_cursor(prompt_win(), { 1, 0 })
+        keys("i" .. text .. string.rep("<Left>", back) .. "\24\15\25<Esc>")
+        vim.wait(80)
+        check(draft() == expected, label)
+    end
+
+    -- 旧实现只替换到光标，旧尾部留在原处（得到 @a.luaa）
+    typed("@a.lua", 1, "光标在引用内部时原生补全不改动草稿", "@a.lua")
+    typed("看 @a.lua 说明", 4, "带说明时引用内部的原生补全不改动草稿", "看 @a.lua 说明")
+    -- 中文路径：旧实现把残余的最后一个字符当前缀，得到 @子目录/子
+    typed("@子", 1, "中文引用内部的原生补全不改动草稿", "@子")
+    -- 词尾仍可用：接受后写完整路径
+    typed("@子", 0, "引用末尾仍能接受候选", "@子目录/")
 end
 
 -- 真实 <C-x><C-o>：补全接受与取消，路径前后缀都保留
@@ -320,11 +352,11 @@ local function check_ctrl_x_ctrl_o()
     -- 前后缀保留：说明文字不进入引用
     api.nvim_set_current_win(prompt_win())
     api.nvim_buf_set_lines(prompt_buf(), 0, -1, false, { "前缀 @a.lu 后缀" })
-    api.nvim_win_set_cursor(prompt_win(), { 1, #"前缀 @a.lu" })
+    -- 普通模式光标先停在最后一个字符上，a 之后正好处在引用末尾
+    api.nvim_win_set_cursor(prompt_win(), { 1, #"前缀 @a.lu" - 1 })
     keys("a\24\15\25<Esc>")
     vim.wait(80)
-    check(draft() == "前缀 @a.lu 后缀" or draft() == "前缀 @a.lua 后缀",
-        "补全只改引用，前后缀与说明保留")
+    check(draft() == "前缀 @a.lua 后缀", "补全只改引用，前后缀与说明保留")
     check(#prompts(job) == 0, "补全过程不发送提示")
 end
 
@@ -577,6 +609,7 @@ local function run()
     check_trailing_text()
     check_space_path()
     check_many_files()
+    check_newline_name()
     check_hidden_insert()
     check_ctrl_x_ctrl_o()
     check_project_switch()
@@ -586,6 +619,7 @@ local function run()
     check_repeat_accept()
     check_cursor_snapshot()
     check_cross_type_stale()
+    check_native_inside_reference()
     check_chinese_columns()
     check_builtin_completion()
 end

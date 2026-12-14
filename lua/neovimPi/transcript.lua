@@ -95,12 +95,21 @@ local function view_width(session)
     return 80
 end
 
+--- 渲染期取值：制表符按输出缓冲区自己的制表位展开，与 Neovim 的显示一致。
+---@param session table
+---@return table { tabstop }
+local function runtime_of(session)
+    local buf = loaded_view(session)
+    local step = buf and vim.bo[buf].tabstop or vim.o.tabstop
+    return { tabstop = step }
+end
+
 --- 渲染正文：助手回复走 Markdown，其他条目保留原样文本。
 --- 行首类型标记交给 messageView，折行时前缀与正文一起算宽度。
 ---@return string[] lines
 ---@return table[] marks 相对行号的样式片段
 local function render_entry(session, entry)
-    return messageView.rows(entry, view_width(session), PREFIX[entry.kind] or "")
+    return messageView.rows(entry, view_width(session), PREFIX[entry.kind] or "", runtime_of(session))
 end
 
 --- 给一条条目挂上装饰；上一条的类型决定轮内留白。
@@ -120,7 +129,7 @@ end
 
 local function entry_lines(session, entry)
     if entry.kind == "process" then
-        local lines, rowmap = processView.render(entry.turn, view_width(session))
+        local lines, rowmap = processView.render(entry.turn, view_width(session), runtime_of(session))
         entry.rowmap = rowmap
         return lines
     end
@@ -307,7 +316,7 @@ end
 function M.ensure_process(session)
     if session.process_entry then return session.process_entry end
     if not session.turn then return end
-    local lines = processView.render(session.turn, view_width(session))
+    local lines = processView.render(session.turn, view_width(session), runtime_of(session))
     if #lines == 0 then return end
     local entry = insert_entry(session, { kind = "process", turn = session.turn })
     -- 正文先到时把过程条目挪到它前面，摘要始终排在正文之上

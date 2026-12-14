@@ -526,6 +526,54 @@ local function check_write_failure()
     check(#replies == 1 and replies[1].id == "wf-2", "写失败不影响后续请求")
 end
 
+-- 多行标题与多行选项：弹窗照常出现，序号对齐，答复仍是选项原文
+local function check_multiline()
+    local job = reset()
+    request(job, { type = "extension_ui_request", method = "confirm", title = "缺少编号" })
+    request(job, { type = "extension_ui_request", method = "confirm", id = vim.NIL })
+    check(not dialog_win() and #writes(job) == 0, "无有效编号的弹窗不入队也不答复")
+    request(job, {
+        type = "extension_ui_request", id = "ml-title", method = "select",
+        title = "第一行标题\n第二行标题", options = { "甲", "乙" },
+    })
+    check(dialog_win() ~= nil, "多行标题照样弹出选择框")
+    check(dialog_text():find("第二行标题", 1, true) ~= nil, "多行标题整段显示")
+    check(dialog_text():find("1. 甲", 1, true) ~= nil, "多行标题不影响选项序号")
+    keys("2")
+    local replies = writes(job)
+    check(#replies == 1 and replies[1].value == "乙", "多行标题下序号直选正确")
+
+    -- 选项本身带换行：序号、移动与确认都落在整项上
+    request(job, {
+        type = "extension_ui_request", id = "ml-option", method = "select",
+        title = "选片段", options = { "第一段\n第二段", "另一个" },
+    })
+    check(dialog_win() ~= nil, "多行选项照样弹出选择框")
+    check(dialog_text():find("第二段", 1, true) ~= nil, "多行选项的第二行可见")
+    check(dialog_text():find("2. 另一个", 1, true) ~= nil, "多行选项后下一项序号连续")
+    keys("j")
+    keys("<CR>")
+    replies = writes(job)
+    check(#replies == 2 and replies[2].id == "ml-option" and replies[2].value == "另一个",
+        "多行选项下移动后确认回传第二项")
+
+    -- 确认框的多行标题：整段显示，按键照常生效
+    request(job, {
+        type = "extension_ui_request", id = "ml-confirm", method = "confirm",
+        title = "第一行\n第二行", message = "全部消息将丢失。",
+    })
+    check(dialog_text():find("第二行", 1, true) ~= nil, "确认框多行标题整段显示")
+    keys("n")
+    replies = writes(job)
+    check(#replies == 3 and replies[3].confirmed == false, "确认框多行标题下按 n 拒绝")
+
+    -- 前面的多行请求不能卡住后面的请求
+    request(job, { type = "extension_ui_request", id = "ml-after", method = "confirm", title = "后续请求" })
+    check(dialog_text():find("后续请求", 1, true) ~= nil, "多行请求之后仍能展示下一题")
+    keys("y")
+    check(#writes(job) == 4, "后续请求正常答复")
+end
+
 local function run()
     check_select()
     check_confirm()
@@ -541,6 +589,7 @@ local function run()
     check_stale_callbacks()
     check_project_isolation()
     check_write_failure()
+    check_multiline()
     check_disconnect()
     check_during_history()
 end

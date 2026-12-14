@@ -10,12 +10,16 @@ local commands = {
     PiOlder = "older",
     PiCopy = "copy",
     PiAddFile = "add_file",
-    PiAddSelection = "add_selection",
     PiDialog = "dialog",
 }
 for name, action in pairs(commands) do
     vim.api.nvim_create_user_command(name, function() require("neovimPi")[action]() end, {})
 end
+
+-- 视觉模式下按 : 时 Vim 会补上可视范围，这一条接受它；其余命令不放宽范围
+vim.api.nvim_create_user_command("PiAddSelection", function(args)
+    require("neovimPi").add_selection(args.range, args.line1, args.line2)
+end, { range = true })
 
 vim.api.nvim_create_autocmd("VimLeavePre", {
     callback = function()
