@@ -61,6 +61,37 @@ local function own_statusline()
     return laststatus ~= 0 and laststatus ~= 3
 end
 
+-- 面板写下的窗口局部选项：值还是自己写的那个才允许改写或收回。
+-- 全局状态栏下局部 statusline 由用户的状态栏插件按 100ms 刷新，覆盖它就是抢别人的底栏。
+local OWNED = { statusline = {}, winbar = {} }
+
+--- 当前窗口局部选项的值。
+---@param name string
+---@param win integer
+---@return string
+local function option_value(name, win)
+    return api.nvim_get_option_value(name, { scope = "local", win = win })
+end
+
+--- 写下面板自己的局部选项并登记。
+---@param name string
+---@param win integer
+---@param value string
+local function take_option(name, win, value)
+    if option_value(name, win) ~= value then vim.wo[win][name] = value end
+    OWNED[name][win] = value
+end
+
+--- 收回面板写下的局部选项：值已被第三方改写时原样保留。
+---@param name string
+---@param win integer
+local function release_option(name, win)
+    local value = OWNED[name][win]
+    OWNED[name][win] = nil
+    if not value or not api.nvim_win_is_valid(win) then return end
+    if option_value(name, win) == value then vim.wo[win][name] = "" end
+end
+
 --- 底部边线：状态片段已含图标、空格与分隔符，右侧留一格再接圆角。
 ---@param pieces { text: string, group: string }[]
 ---@return string
@@ -399,7 +430,7 @@ local function decorate_prompt(session, win)
     local parts = ui.status_parts(session)
     if own_statusline() then
         vim.wo[win].winbar = top_edge(label, "PiPrompt")
-        vim.wo[win].statusline = bottom_edge(status.segments(session.status, inside, parts))
+        take_option("statusline", win, bottom_edge(status.segments(session.status, inside, parts)))
         rail_fillchars(win, true)
         return
     end
@@ -415,8 +446,8 @@ local function decorate_prompt(session, win)
     end
     local pieces = status.segments(session.status, limit, parts)
     vim.wo[win].winbar = shared_edge(keep_label and label or nil, "PiPrompt", pieces)
-    -- 状态栏交回全局：全局状态栏按当前窗口取值，留着就是全屏铺开的一条边线
-    vim.wo[win].statusline = ""
+    -- 状态栏交回全局：全局底栏按当前窗口取值，用户的状态栏插件持有它，只收回自己写过的值
+    release_option("statusline", win)
     rail_fillchars(win, false)
 end
 
@@ -436,6 +467,38 @@ local function view_title(session)
     return table.concat(pieces)
 end
 
+--- 输出区顶栏：项目名与扩展标题，按行内高亮摆好。
+---@param session table
+---@return string
+local function view_bar(session)
+    local ui = require("neovimPi.ui")
+    local title = ui.title_text(session)
+    if not title then return "" end
+    local name = vim.fn.fnamemodify(session.root, ":t")
+    return "%#PiMuted#" .. escape(" pi · " .. name) .. "%*"
+        .. "%#PiBorder# ▸ %*%#PiAssistant#" .. escape(title) .. "%*"
+end
+
+--- 输出区标题：窗口自己画状态栏时挂在状态栏上；全局状态栏或隐藏状态栏时挂顶栏。
+--- 全局底栏属于用户的状态栏插件，面板不往上写任何东西。
+---@param session table
+---@param win integer
+local function decorate_view(session, win)
+    if own_statusline() then
+        take_option("statusline", win, view_title(session))
+        release_option("winbar", win)
+        return
+    end
+    release_option("statusline", win)
+    local bar = view_bar(session)
+    -- 没有标题时只收回自己写过的那一条，不碰别人的输出区顶栏
+    if bar == "" then
+        release_option("winbar", win)
+        return
+    end
+    take_option("winbar", win, bar)
+end
+
 --- 把会话状态写进面板底部的边线；宽度不足时按优先级截断。
 ---@param session table
 function M.update_status(session)
@@ -444,7 +507,7 @@ function M.update_status(session)
     local prompt = window(session.prompt)
     if prompt then decorate_prompt(session, prompt) end
     local view = window(session.view)
-    if view then vim.wo[view].statusline = view_title(session) end
+    if view then decorate_view(session, view) end
 end
 
 --- 显示当前项目的面板：上方输出区，下方唯一的提示输入框。
@@ -513,6 +576,12 @@ function M.hide(session)
     if view then session.width = api.nvim_win_get_width(view) end
     for _, win in pairs({ prompt, view }) do
         if win then close_window(win) end
+    end
+    -- 窗口编号不会复用：关掉的窗口不再登记
+    for _, owned in pairs(OWNED) do
+        for win in pairs(owned) do
+            if not api.nvim_win_is_valid(win) then owned[win] = nil end
+        end
     end
     session.prompt_win = nil
     if session.origin and api.nvim_win_is_valid(session.origin) and
